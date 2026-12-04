@@ -82,8 +82,24 @@ def build_fundamentals(**overrides) -> Fundamentals:
     data.fcf = 9.0e9
     data.tax_rate = 0.21
     data.shares_outstanding = 1.0e9
+    # Champs du modèle de revenu résiduel. Sans eux, le secteur « Industrials »
+    # est valorisé sur le ROE et ressortirait « non calculable ».
+    data.effective_tax_rate = 0.21
+    data.tax_rate_source = "effectif"
+    data.equity_common = 5.0e10
+    data.equity_common_prev = 4.6e10
+    data.equity_common_avg = 4.8e10
+    data.net_income_common = 8.0e9
+    data.roe = 8.0e9 / 4.8e10
     for key, value in overrides.items():
         setattr(data, key, value)
+    # Un override d'`ebit` vise le rendement sur capital : on le répercute sur
+    # le résultat et donc sur le ROE, pour que les deux métriques racontent la
+    # même histoire quel que soit le secteur de la doublure.
+    if "ebit" in overrides and "roe" not in overrides:
+        data.net_income_common = data.ebit * (1.0 - data.tax_rate)
+        data.roe = (data.net_income_common / data.equity_common_avg
+                    if data.equity_common_avg else float("nan"))
     return data
 
 
@@ -231,18 +247,18 @@ def test_combine_returns_zero_without_any_pillar():
 def test_analyze_returns_three_pillars(stub_providers):
     result = analyze("TEST", CFG)
     assert [p.key for p in result.pillars] == [
-        "alpha", "capital_structure", "momentum",
+        "alpha", "valuation", "momentum",
     ]
     assert result.ticker == "TEST"
     assert result.company_name == "Société de test"
 
 
 def test_analyze_is_undervalued_when_cheap(stub_providers):
-    """Société très rentable dont le cours progresse : décote sur les trois piliers.
+    """Un alpha franc et un momentum porteur emportent le verdict.
 
-    Le verdict d'ensemble exige un accord entre piliers : le score de chacun
-    étant borné à ±2 et le pilier Modigliani-Miller ne pesant que 30 %, il ne
-    peut pas à lui seul franchir le seuil si les deux autres le contredisent.
+    Le pilier de valorisation ne pèse plus : son niveau est dominé par
+    l'absence des incorporels dans la base de capital comptable. Le verdict
+    repose donc sur l'alpha et le momentum, et son poids leur est reporté.
     """
     stub_providers["fundamentals"] = build_fundamentals(ebit=4.0e10)
     stub_providers["prices"] = build_prices(
@@ -251,32 +267,44 @@ def test_analyze_is_undervalued_when_cheap(stub_providers):
     result = analyze("TEST", CFG)
 
     assert result.verdict == VERDICT_UNDERVALUED
-    assert result.upside_pct > 0
+    # Aucun potentiel implicite : le modèle ne fixe pas de niveau de prix.
+    assert math.isnan(result.upside_pct)
 
 
-def test_one_saturated_pillar_cannot_carry_the_verdict(stub_providers):
-    """Un seul pilier au maximum ne suffit pas à emporter le verdict.
+def test_the_valuation_pillar_never_scores(stub_providers):
+    """La garantie structurelle : ce pilier ne peut plus emporter de verdict.
 
-    C'est la garantie recherchée : le score composite exige la concordance
-    d'au moins deux piliers, faute de quoi une donnée comptable aberrante
-    déclencherait à elle seule un signal d'achat.
+    Son niveau est dominé par l'absence des incorporels — l'algo a mesuré que
+    justifier le multiple médian du CAC 40 exigerait une persistance
+    supérieure à 1, valeur à laquelle la série diverge. Un rendement sur
+    capital spectaculaire ne doit donc pas produire un signal d'achat.
     """
     stub_providers["fundamentals"] = build_fundamentals(ebit=4.0e10)
     result = analyze("TEST", CFG)
 
-    mm = next(p for p in result.pillars if p.key == "capital_structure")
-    assert mm.score == pytest.approx(CFG.score_clip)   # saturé
-    others = [p for p in result.pillars if p.key != "capital_structure"]
-    assert all(p.score < 0 for p in others)            # en sens inverse
-    assert result.verdict == VERDICT_FAIR
+    pillar = next(p for p in result.pillars if p.key == "valuation")
+    assert pillar.score == 0.0
+    assert pillar.available is False
+    assert pillar.details.get("scores_verdict") is False
+    # Mais il reste informatif : le rendement mesuré est exposé.
+    assert pillar.details.get("metric_value") is not None
 
 
-def test_analyze_is_overvalued_when_expensive(stub_providers):
-    """Résultat d'exploitation dérisoire au regard de la capitalisation."""
-    stub_providers["fundamentals"] = build_fundamentals(ebit=6.0e8)
+def test_analyze_is_overvalued_when_the_measured_pillars_say_so(stub_providers):
+    """Alpha négatif : c'est l'alpha et le momentum qui rendent le verdict."""
+    stub_providers["prices"] = build_prices(
+        stub_providers["factors"], alpha=-0.012, beta=1.0,
+    )
     result = analyze("TEST", CFG)
     assert result.verdict == VERDICT_OVERVALUED
-    assert result.upside_pct < 0
+
+
+def test_a_derisory_ebit_no_longer_drives_the_verdict(stub_providers):
+    """Ce qui a changé : un EBIT dérisoire ne suffit plus à dire surévaluée."""
+    stub_providers["fundamentals"] = build_fundamentals(ebit=6.0e8)
+    result = analyze("TEST", CFG)
+    pillar = next(p for p in result.pillars if p.key == "valuation")
+    assert pillar.score == 0.0
 
 
 def test_analyze_without_fundamentals_still_produces_a_verdict(stub_providers):
@@ -284,8 +312,8 @@ def test_analyze_without_fundamentals_still_produces_a_verdict(stub_providers):
     stub_providers["fundamentals"] = None
     result = analyze("TEST", CFG)
 
-    mm = next(p for p in result.pillars if p.key == "capital_structure")
-    assert mm.available is False
+    pillar = next(p for p in result.pillars if p.key == "valuation")
+    assert pillar.available is False
     assert any("fondamentaux" in w.lower() for w in result.warnings)
     # Les deux autres piliers portent alors tout le poids.
     assert result.confidence < 1.0
@@ -308,16 +336,16 @@ def test_analyze_warns_when_dividends_are_excluded(stub_providers):
     assert any("dividende" in w.lower() for w in result.warnings)
 
 
-def test_analyze_without_factors_degrades_gracefully(stub_providers):
-    stub_providers["factors"] = None
-    result = analyze("TEST", CFG)
+def test_analyze_without_factors_refuses_rather_than_inventing_a_verdict(stub_providers):
+    """Sans facteurs il ne reste rien : l'alpha et le momentum en dépendent.
 
-    alpha = next(p for p in result.pillars if p.key == "alpha")
-    momentum = next(p for p in result.pillars if p.key == "momentum")
-    assert alpha.available is False
-    assert momentum.available is False
-    # Seul le pilier Modigliani-Miller subsiste.
-    assert next(p for p in result.pillars if p.key == "capital_structure").available
+    Le pilier de valorisation ne rend pas de verdict à lui seul, donc publier
+    « au juste prix » ici serait un verdict sans aucune mesure derrière.
+    """
+    stub_providers["factors"] = None
+    with pytest.raises(TickerError) as excinfo:
+        analyze("TEST", CFG)
+    assert "Fama-French" in str(excinfo.value)
 
 
 def test_confidence_drops_with_warnings(stub_providers):
@@ -329,13 +357,14 @@ def test_confidence_drops_with_warnings(stub_providers):
     assert noisy < clean
 
 
-def test_negative_ebit_neutralises_the_mm_pillar(stub_providers):
+def test_a_negative_ebit_is_refused_with_its_reason(stub_providers):
+    """L'écran de crédit, lui, continue : c'est le cas qu'il doit signaler."""
     stub_providers["fundamentals"] = build_fundamentals(ebit=-2.0e9)
     result = analyze("TEST", CFG)
 
-    mm = next(p for p in result.pillars if p.key == "capital_structure")
-    assert mm.available is False
-    assert any("exploitation" in w.lower() for w in result.warnings)
+    pillar = next(p for p in result.pillars if p.key == "valuation")
+    assert pillar.available is False
+    assert result.credit is not None and result.credit.credit_risk
 
 
 def test_summary_reports_divergent_pillars(stub_providers):
@@ -453,15 +482,16 @@ def test_valuation_converts_accounts_to_the_market_cap_currency(stub_providers):
     finally:
         fx_module.latest_rate = original
 
-    base_mm = next(p for p in baseline.pillars if p.key == "capital_structure")
-    conv_mm = next(p for p in converted.pillars if p.key == "capital_structure")
-    assert base_mm.available and conv_mm.available
-    assert conv_mm.details["divergence_pct"] != pytest.approx(
-        base_mm.details["divergence_pct"]
+    base_pillar = next(p for p in baseline.pillars if p.key == "valuation")
+    conv_pillar = next(p for p in converted.pillars if p.key == "valuation")
+    assert base_pillar.details.get("divergence_pct") is not None
+    assert conv_pillar.details.get("divergence_pct") is not None
+    assert conv_pillar.details["divergence_pct"] != pytest.approx(
+        base_pillar.details["divergence_pct"]
     )
 
 
-def test_missing_exchange_rate_neutralises_the_mm_pillar(stub_providers):
+def test_missing_exchange_rate_neutralises_the_valuation(stub_providers):
     """Le dollar de Taïwan n'est pas publié par la BCE.
 
     Supposer la parité comparerait une capitalisation en dollars à des comptes
@@ -477,8 +507,8 @@ def test_missing_exchange_rate_neutralises_the_mm_pillar(stub_providers):
     finally:
         fx_module.latest_rate = original
 
-    mm = next(p for p in result.pillars if p.key == "capital_structure")
-    assert not mm.available
+    pillar = next(p for p in result.pillars if p.key == "valuation")
+    assert pillar.details.get("divergence_pct") is None
     assert any("change" in w.lower() for w in result.warnings)
 
 
@@ -704,127 +734,44 @@ def test_a_transient_failure_points_at_the_diagnostic(stub_providers, monkeypatc
 
 # ── Zone d'achat : le seuil du verdict traduit en cours ──────────────────
 
-def test_the_buy_price_makes_the_composite_cross_the_threshold(stub_providers):
-    """À ce cours, le score composite doit valoir exactement le seuil.
+# --------------------------------------------------------------------------- #
+#  Aucun prix cible : le modèle ne peut pas en soutenir un                     #
+# --------------------------------------------------------------------------- #
 
-    C'est la propriété qui définit la zone : annoncer un prix d'achat que le
-    modèle ne confirmerait pas à ce prix-là serait pire que ne rien annoncer.
+def test_no_target_price_is_emitted(stub_providers):
+    """Le modèle est ancré sur la valeur comptable, qui exclut les incorporels.
+
+    L'algorithme de production l'a mesuré sur le CAC 40 — Schneider cours
+    236,05 cible 51,42, Safran 313,30 / 54,61, L'Oréal 443,80 / 102,14 — et a
+    cessé d'émettre un prix cible. Un prix cible fabriqué est pire que pas de
+    prix cible : un take-profit d'achat sous son propre stop fermerait la
+    position à perte à la seconde où il s'exécute.
     """
-    # Le pilier Modigliani-Miller pèse 0,30 et sature à ±2 : il ne peut
-    # apporter que 0,60 au composite. Il faut donc que les deux autres piliers
-    # ne s'y opposent pas, sans quoi aucun cours ne franchit le seuil.
-    stub_providers["prices"] = build_prices(
-        stub_providers["factors"], alpha=0.012, beta=1.0,
-    )
-    result = analyze("TEST", CFG_CALM)
-    assert math.isfinite(result.buy_below)
-
-    # On rejoue l'analyse en plaçant le cours à la borne annoncée.
-    history = stub_providers["prices"]
-    factor = result.buy_below / history.last_price
-    stub_providers["prices"] = PriceHistory(
-        history.monthly * factor, source=history.source,
-        last_price=result.buy_below, total_return=history.total_return,
-    )
-    stub_providers["quote"] = build_quote(
-        stub_providers["quote"].market_cap * factor,
-    )
-    at_threshold = analyze("TEST", CFG_CALM)
-
-    assert at_threshold.composite_score == pytest.approx(
-        CFG_CALM.verdict_threshold, abs=0.05
-    )
-
-
-def test_a_cheaper_price_moves_the_verdict_towards_undervalued(stub_providers):
-    baseline = analyze("TEST", CFG)
-    stub_providers["quote"] = build_quote(stub_providers["quote"].market_cap * 0.5)
-    cheaper = analyze("TEST", CFG)
-    assert cheaper.composite_score > baseline.composite_score
-
-
-def test_the_band_uses_every_pillar_not_just_valuation(stub_providers):
-    """Le seuil doit bouger quand l'alpha ou le momentum changent.
-
-    Une zone calculée sur le seul pilier Modigliani-Miller serait insensible
-    aux deux autres, et ne répondrait donc pas à la question posée : « à quel
-    prix ce titre devient-il une opportunité selon l'ENSEMBLE du modèle ? »
-    """
-    stub_providers["prices"] = build_prices(
-        stub_providers["factors"], alpha=0.006, beta=1.0,
-    )
-    weak = analyze("TEST", CFG_CALM).buy_below
-
-    # Un alpha plus fort relève le seuil : il reste moins de chemin à
-    # parcourir depuis le cours pour faire basculer le composite.
-    stub_providers["prices"] = build_prices(
-        stub_providers["factors"], alpha=0.012, beta=1.0,
-    )
-    strong = analyze("TEST", CFG_CALM).buy_below
-
-    assert math.isfinite(weak) and math.isfinite(strong)
-    assert strong > weak
-
-
-def test_an_unreachable_threshold_is_reported_as_such(stub_providers):
-    """Quand les autres piliers s'y opposent, aucun cours ne suffit.
-
-    Le pilier Modigliani-Miller est borné à ±2 : passé cette saturation, une
-    décote supplémentaire n'ajoute plus rien au score. Inventer un prix serait
-    trompeur.
-    """
-    from taurus_core.valuation import _price_for_score, _pillar_weights
-
-    pillars = [
-        Pillar(key="alpha", name="alpha", score=-2.0, weight=0.40,
-               available=True, headline="", verdict="", explanation=""),
-        Pillar(key="capital_structure", name="mm", score=0.0, weight=0.30,
-               available=True, headline="", verdict="", explanation=""),
-        Pillar(key="momentum", name="mom", score=-2.0, weight=0.30,
-               available=True, headline="", verdict="", explanation=""),
-    ]
-    weights = _pillar_weights(pillars, False, CFG)
-    price, reason = _price_for_score(
-        CFG.verdict_threshold, pillars, weights, lambda p: 100.0, 50.0, CFG,
-    )
-    assert math.isnan(price)
-    # Saturation, pas donnée manquante : les deux cas appellent des messages
-    # opposés à l'écran.
-    assert reason == "sature"
-
-
-def test_a_missing_valuation_pillar_is_not_a_saturation(stub_providers):
-    """Sans fondamentaux, aucun pilier ne dépend du cours.
-
-    Le confondre avec une saturation laisserait croire à un jugement du modèle
-    là où il n'y a qu'une donnée absente.
-    """
-    stub_providers["fundamentals"] = None
     result = analyze("TEST", CFG)
-
-    assert math.isnan(result.buy_below)
-    assert result.buy_below_reason == "pilier_absent"
-
-
-def test_a_reachable_threshold_says_so(stub_providers):
-    stub_providers["prices"] = build_prices(
-        stub_providers["factors"], alpha=0.012, beta=1.0,
-    )
-    result = analyze("TEST", CFG_CALM)
-    assert math.isfinite(result.buy_below)
-    assert result.buy_below_reason == "atteignable"
-
-
-def test_no_band_without_the_valuation_pillar(stub_providers):
-    """Sans fondamentaux, aucun pilier ne dépend du cours.
-
-    C'est le cas d'une cotation locale hors périmètre SEC, sans clé d'API :
-    le verdict tient sur l'alpha et le momentum, qu'un prix hypothétique
-    aujourd'hui ne change pas.
-    """
-    stub_providers["fundamentals"] = None
-    result = analyze("TEST", CFG)
-
-    assert not next(p for p in result.pillars if p.key == "capital_structure").available
     assert math.isnan(result.buy_below)
     assert math.isnan(result.sell_above)
+    assert math.isnan(result.fair_value)
+    assert math.isnan(result.upside_pct)
+    assert result.buy_below_reason == "modele_sans_niveau"
+
+
+def test_the_reason_is_the_same_whatever_the_fundamentals(stub_providers):
+    """Ce n'est pas une donnée manquante, c'est une limite du modèle."""
+    for fundamentals in (None, build_fundamentals(ebit=4.0e10),
+                         build_fundamentals(ebit=-2.0e9)):
+        stub_providers["fundamentals"] = fundamentals
+        assert analyze("TEST", CFG).buy_below_reason == "modele_sans_niveau"
+
+
+def test_a_cheaper_price_no_longer_moves_the_verdict(stub_providers):
+    """Les piliers qui comptent mesurent des RENDEMENTS, pas un niveau.
+
+    L'alpha porte sur quarante-huit mois et le momentum sur douze mois arrêtés
+    il y a un mois : un prix hypothétique aujourd'hui ne les réécrit pas. Il
+    n'existe donc aucun cours auquel le verdict basculerait, et prétendre le
+    contraire reviendrait à inventer une zone d'achat.
+    """
+    baseline = analyze("TEST", CFG)
+    stub_providers["quote"] = build_quote(market_cap=1.0e11 / 3.0)
+    cheaper = analyze("TEST", CFG)
+    assert cheaper.composite_score == pytest.approx(baseline.composite_score)

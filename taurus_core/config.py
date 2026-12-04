@@ -36,7 +36,11 @@ class ValuationConfig:
     # ------------------------------------------------------------------ #
     #  Modèle factoriel Fama-French 5 facteurs                            #
     # ------------------------------------------------------------------ #
-    lookback_months: int = 60          # fenêtre de régression roulante
+    # 48 mois et non 60 : aligné sur `TaurusConfig.lookback_months` de l'algo,
+    # qui l'a réduit en novembre 2026. Une fenêtre de 60 mois exige un
+    # historique complet et écarte les titres plus jeunes ; 48 mois reste
+    # au-dessus du minimum de 36 observations du modèle.
+    lookback_months: int = 48          # fenêtre de régression roulante
     min_obs: int = 36                  # seuil « confortable » d'observations
     hard_min_obs: int = 24             # en dessous : régression refusée
     alpha_tstat_threshold: float = 2.0 # repli si le t critique est indisponible
@@ -44,34 +48,46 @@ class ValuationConfig:
     # ------------------------------------------------------------------ #
     #  Structure du capital (écran Modigliani-Miller)                     #
     # ------------------------------------------------------------------ #
+    # Seuil de divergence du pilier de valorisation (revenu résiduel), et non
+    # plus de l'écart MM : l'écart MM était toujours ≤ 0 par construction.
     leverage_gap_threshold: float = 0.25   # 25 % d'écart → signal
-    min_interest_coverage: float = 1.5     # EBIT / intérêts en dessous → alerte
+    min_interest_coverage: float = 1.5     # EBIT / intérêts en dessous → fragile
+    max_prob_default: float = 0.20         # probabilité de défaut Merton au-delà → fragile
     industry_distress_costs: bool = True   # coûts de faillite sectoriels
     variable_credit_spread: bool = True    # spread fonction du levier
     return_df: float = 5.0                 # degrés de liberté Student-t (Merton)
     default_tax_rate: float = 0.21         # taux d'IS par défaut (US)
 
-    # Valorisation de la firme non endettée (méthode APV).
-    # Le coût des fonds propres non endettés est obtenu par le MEDAF à partir
-    # du bêta dé-leviérisé issu de la régression Fama-French ; la prime de
-    # risque des actions est le paramètre exogène le plus structurant.
-    equity_risk_premium: float = 0.05      # prime de risque actions (US, long terme)
-    terminal_growth: float = 0.025         # croissance à l'infini, après convergence
-    min_discount_spread: float = 0.02      # écart plancher entre r_U et g
-    default_unlevered_beta: float = 1.0    # si le bêta n'est pas estimable
-
-    # Valorisation en deux étages. Une croissance perpétuelle uniforme
-    # sous-valorise mécaniquement toute société croissant plus vite qu'elle :
-    # Alphabet devrait croître à 7 % perpétuels pour justifier son cours, et
-    # ressortait donc décoté de 65 % avec un taux unique de 2,5 %.
+    # ------------------------------------------------------------------ #
+    #  Valorisation : revenu résiduel (Ohlson / Penman)                   #
+    # ------------------------------------------------------------------ #
+    # L'écran Modigliani-Miller ne pouvait pas valoriser une entreprise : la
+    # valeur non endettée y est déduite du cours (VU = capitalisation + dette
+    # nette − bouclier fiscal), si bien que l'écart se réduit algébriquement à
+    # −(détresse + agence)/capitalisation, donc toujours ≤ 0. Mesuré sur le
+    # S&P 500 par l'algo : 0 fois sur 482, et l'écart va de −0,00 % à −1,32 %.
     #
-    # Premier étage : la croissance propre à la société, estimée sur son
-    # chiffre d'affaires, convergeant linéairement vers le taux terminal.
-    # Second étage : perpétuité au taux terminal.
-    explicit_growth_years: int = 10        # durée de la convergence
-    max_initial_growth: float = 0.15       # plafond : nul ne croît à 20 % dix ans
-    min_initial_growth: float = -0.05      # plancher : activité en déclin
-    default_initial_growth: float = 0.03   # si l'historique est indisponible
+    # Le pilier de valorisation estime désormais la valeur des capitaux propres
+    # SANS prendre le cours en entrée, donc il peut diverger du marché dans les
+    # deux sens — et c'est ce qui donne un prix cible exploitable :
+    #
+    #     V = B + B × (R0 − r) × q / (1 − q),     q = φ / (1 + r)
+    #
+    # B la base de capital, R0 le rendement courant, r son coût, φ la
+    # persistance mesurée de l'excédent. Comme φ < 1 < 1 + r, la série
+    # converge en forme fermée : aucun horizon à choisir.
+    equity_risk_premium: float = 0.05      # prime de risque actions
+    default_unlevered_beta: float = 1.0    # si le bêta n'est pas estimable
+    # Un rendement sur capital hors de cette bande signale un dénominateur
+    # effondré : le chiffre est un artefact, pas une mesure.
+    return_winsor: tuple = (-0.50, 1.00)
+    # Fichier de calibration : la PROCÉDURE est figée, les NOMBRES sont
+    # réestimés par trimestre dans l'algo et archivés avec leur date.
+    calibration_file: str = "valuation_2026Q4.json"
+
+    # Conservé pour l'écran de crédit MM (bouclier fiscal, détresse, Merton),
+    # qui reste affiché comme une alerte de solidité de bilan.
+    default_tax_rate_fallback: float = 0.25
 
     # ------------------------------------------------------------------ #
     #  Momentum (Jegadeesh & Titman 12-1, ajusté de la volatilité)        #

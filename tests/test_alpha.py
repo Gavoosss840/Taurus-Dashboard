@@ -188,11 +188,17 @@ def test_hc1_stderr_matches_white_formula():
     là où l'erreur-type classique ne l'est pas. On vérifie donc la formule.
     """
     rng = np.random.default_rng(3)
-    factors = synthetic_factors(n_months=60)
+    # Exactement la fenêtre de régression : la reconstruction indépendante
+    # ci-dessous porte sur toutes les lignes fournies, alors que
+    # `compute_alpha` ne retient que les `lookback_months` derniers mois. Une
+    # série plus longue comparerait deux échantillons différents.
+    n_months = CFG.lookback_months
+    factors = synthetic_factors(n_months=n_months)
     # Volatilité qui double à mi-parcours : hétéroscédasticité franche.
-    scale = np.concatenate([np.full(30, 0.01), np.full(30, 0.08)])
+    half = n_months // 2
+    scale = np.concatenate([np.full(half, 0.01), np.full(n_months - half, 0.08)])
     returns = returns_from(factors, alpha=0.003, betas=BETAS)
-    returns = returns + rng.normal(0.0, 1.0, 60) * scale
+    returns = returns + rng.normal(0.0, 1.0, n_months) * scale
 
     result = compute_alpha(returns, factors, CFG)
     assert result is not None

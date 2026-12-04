@@ -81,14 +81,15 @@ def engine_config() -> dict:
         "leverage_gap_threshold_pct": cfg.leverage_gap_threshold * 100,
         "weights": {
             "alpha": cfg.w_alpha,
-            "capital_structure": cfg.w_mm,
+            "valuation": cfg.w_mm,
             "momentum": cfg.w_momentum,
         },
         "verdict_threshold": cfg.verdict_threshold,
         "verdict_strong_threshold": cfg.verdict_strong_threshold,
         "risk_free_rate_annual": cfg.risk_free_rate_annual,
         "equity_risk_premium": cfg.equity_risk_premium,
-        "terminal_growth": cfg.terminal_growth,
+        "calibration_file": cfg.calibration_file,
+        "max_prob_default": cfg.max_prob_default,
         "return_df": cfg.return_df,
     }
 

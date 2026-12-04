@@ -8,7 +8,7 @@ un seul titre est concerné, mais la spécification économétrique est identiqu
     r_i − rf = α + β_mkt·(Mkt−RF) + β_smb·SMB + β_hml·HML
                  + β_rmw·RMW + β_cma·CMA + ε
 
-  • MCO sur les 60 derniers mois (cfg.lookback_months) ;
+  • MCO sur les 48 derniers mois (cfg.lookback_months) ;
   • erreur-type de l'intercept robuste à l'hétéroscédasticité (HC1) ;
   • valeur critique de Student à 5 % bilatéral, avec df = n_obs − K
     — le nombre de degrés de liberté résiduels de la régression, pas les

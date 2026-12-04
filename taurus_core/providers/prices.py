@@ -156,10 +156,35 @@ def _from_fmp(ticker: str, start: datetime, end: datetime) -> Optional[PriceHist
 # --------------------------------------------------------------------------- #
 
 def _from_yahoo(ticker: str, start: datetime, end: datetime) -> Optional[PriceHistory]:
+    """Historique Yahoo, demandé en pas QUOTIDIEN puis ramené en fin de mois.
+
+    Les barres mensuelles de Yahoo appliquent mal l'ajustement du dividende sur
+    certains titres hors États-Unis, et la corruption est SILENCIEUSE : la série
+    paraît bien formée, et seule une comparaison avec le quotidien la révèle.
+
+    Mesuré par l'algorithme de production sur 2009-2026, barres mensuelles
+    contre quotidien rééchantillonné en fin de mois :
+
+        univers        points   >1 % faux   >10 % faux   titres touchés
+        S&P 500         11909      0,00 %      0,00 %        0 / 60
+        NASDAQ 100      10589      0,00 %      0,00 %        0 / 60
+        Nikkei 225      12471      0,00 %      0,00 %        0 / 60
+        CAC 40           5867      0,55 %      0,00 %       23 / 31
+        FTSE 100         7212      2,75 %      2,75 %        1 / 38
+
+    Le chiffre du FTSE 100 est CPG.L à lui seul, faux de +66 à +70 % jusqu'en
+    2014 ; sur la jambe londonienne du STOXX 600, III.L affiche −99 % sur trois
+    mois distincts alors que son quotidien est propre.
+
+    Une erreur de −10 % ou +70 % sur un cours passe tous les filtres
+    d'aberration et se propage directement dans l'alpha FF5, les bêtas et le
+    momentum. La série quotidienne ne dépend pas de la logique d'ajustement
+    mensuelle de Yahoo : on la rééchantillonne donc ici.
+    """
     params = {
         "period1": int(start.timestamp()),
         "period2": int(end.timestamp()),
-        "interval": "1mo",
+        "interval": "1d",
         "events": "div|split",
         # Yahoo n'applique les ajustements que si on les demande explicitement.
         "includeAdjustedClose": "true",
@@ -189,8 +214,12 @@ def _from_yahoo(ticker: str, start: datetime, end: datetime) -> Optional[PriceHi
         series = pd.Series(
             values,
             index=pd.to_datetime(timestamps, unit="s", utc=True),
-        )
-        monthly = _to_month_end(series)
+        ).dropna()
+        if series.empty:
+            continue
+        # Dernière séance de chaque mois : c'est le rééchantillonnage qui
+        # remplace les barres mensuelles de Yahoo.
+        monthly = _to_month_end(series.resample("ME").last().dropna())
         if len(monthly) < MIN_MONTHS:
             continue
 
@@ -322,7 +351,11 @@ def get_monthly_prices(
     # pleins vaut mieux qu'une régression sur 52.
     start = end - timedelta(days=int((cfg.history_months_needed + 18) * 30.5))
 
-    cache_key = f"prices_v1_{ticker}_{cfg.history_months_needed}"
+    # v2_d : les cours Yahoo viennent désormais du pas QUOTIDIEN rééchantillonné
+    # en fin de mois, les barres mensuelles appliquant mal l'ajustement du
+    # dividende sur certains titres hors États-Unis. Une entrée v1 porte la
+    # série corrompue et la clé doit donc changer.
+    cache_key = f"prices_v2_d_{ticker}_{cfg.history_months_needed}"
     cached = cache.load(cache_key, cfg)
     if cached is not None:
         return cached

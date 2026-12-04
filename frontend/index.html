@@ -81,11 +81,17 @@
         qu'un écart entre les deux marchés.
       </li>
       <li>
-        <strong>Structure du capital (Modigliani-Miller)</strong> — juste valeur
-        par la valeur actuelle ajustée&nbsp;: perpétuité du résultat
-        d'exploitation net d'impôt, plus le bouclier fiscal de la dette, moins
-        les coûts de détresse financière (modèle de Merton, loi de Student) et
-        les coûts d'agence, moins la dette nette.
+        <strong>Valorisation (revenu résiduel)</strong> — l'entreprise vaut sa
+        base de capital, plus la valeur actuelle des rendements qu'elle obtient
+        <em>au-dessus</em> de son coût du capital, cet excédent décroissant vers
+        zéro à une vitesse mesurée par secteur (Ohlson / Penman). La forme est
+        fermée&nbsp;: aucun horizon à choisir, un seul paramètre non mesuré.
+        <strong>Ce pilier est informatif et ne pèse pas sur le verdict</strong>
+        &nbsp;: la base de capital comptable exclut les incorporels — R&amp;D,
+        marques, certifications, réseaux de distribution sont passés en charges
+        — donc le modèle déclare surévaluée toute société dont la valeur est
+        incorporelle, et ne peut pas soutenir un niveau de prix. Son poids est
+        reporté sur l'alpha et le momentum.
       </li>
       <li>
         <strong>Momentum 12-1 ajusté de la volatilité</strong> — rendement
@@ -98,15 +104,28 @@
       Les facteurs internationaux de Kenneth French sont libellés en dollars.
       Un titre coté dans une autre devise est donc converti avant la
       régression, faute de quoi son alpha absorberait la variation de sa
-      devise. L'écran Modigliani-Miller, lui, raisonne dans la devise des
+      devise. La valorisation, elle, raisonne dans la devise des
       comptes&nbsp;: ASML publie en euros et cote en dollars, et les comparer
       directement mesurerait la parité EUR/USD, pas une décote.
     </p>
+    <p>
+      Modigliani-Miller n'est plus un pilier de valorisation. Sa valeur non
+      endettée était déduite du cours, si bien que son écart se réduisait à
+      −(détresse + agence)/capitalisation, donc toujours négatif&nbsp;: sur le
+      S&amp;P 500, «&nbsp;sous-évaluée&nbsp;» n'est jamais sortie, 0 fois sur
+      482. Il subsiste comme <strong>écran de crédit</strong>&nbsp;: couverture
+      des intérêts, perte d'exploitation chez une société endettée, et
+      probabilité de défaut de Merton. Les deux premières lectures ne
+      s'appliquent pas aux prêteurs, dont la charge d'intérêts est le coût de
+      la matière première.
+    </p>
     <p class="disclaimer">
       Cet outil est un support d'analyse quantitative, pas un conseil en
-      investissement. Les modèles de valorisation par perpétuité sont très
-      sensibles à leurs hypothèses&nbsp;: la grille de sensibilité affichée avec
-      le pilier Modigliani-Miller est à lire avant toute décision.
+      investissement. Le dashboard ne donne <strong>ni juste valeur ni zone
+      d'achat</strong>&nbsp;: le modèle de valorisation est ancré sur la valeur
+      comptable et ne peut pas soutenir un niveau de prix. L'algorithme de
+      production a cessé d'en émettre pour la même raison, après l'avoir mesuré
+      sur le CAC 40. Un prix cible fabriqué serait pire que pas de prix cible.
     </p>
   </section>
 
@@ -171,13 +190,13 @@
           <dt>Cours actuel</dt><dd id="metric-price">—</dd>
         </div>
         <div class="metric">
-          <dt>Juste valeur Modigliani-Miller</dt><dd id="metric-fair">—</dd>
+          <dt>Rendement sur capital / son coût</dt><dd id="metric-fair">—</dd>
         </div>
         <div class="metric">
-          <dt>Potentiel implicite</dt><dd id="metric-upside">—</dd>
+          <dt>Excédent de rendement</dt><dd id="metric-upside">—</dd>
         </div>
         <div class="metric">
-          <dt>Zone d'achat</dt><dd id="metric-band">—</dd>
+          <dt>Prix cible</dt><dd id="metric-band">—</dd>
         </div>
         <div class="metric">
           <dt>Capitalisation</dt><dd id="metric-mcap">—</dd>

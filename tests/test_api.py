@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 from backend.app import app
 from backend.schemas import analysis_to_dict, safe_float
 from taurus_core import valuation
+from taurus_core.config import DEFAULT_CONFIG as CFG
 
 from test_valuation import build_factors, build_fundamentals, build_prices, build_quote
 
@@ -48,9 +49,11 @@ def test_health_reports_ok():
 def test_config_exposes_engine_weights():
     payload = client.get("/api/config").json()
     weights = payload["weights"]
-    assert weights["alpha"] + weights["capital_structure"] + weights["momentum"] \
+    assert weights["alpha"] + weights["valuation"] + weights["momentum"] \
         == pytest.approx(1.0)
-    assert payload["lookback_months"] == 60
+    # 48 mois, aligné sur `TaurusConfig.lookback_months` de l'algo.
+    assert payload["lookback_months"] == CFG.lookback_months == 48
+    assert payload["calibration_file"] == CFG.calibration_file
 
 
 def test_index_serves_the_dashboard():

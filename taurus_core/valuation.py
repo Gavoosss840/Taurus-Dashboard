@@ -40,7 +40,8 @@ import numpy as np
 import pandas as pd
 
 from .alpha import AlphaResult, compute_alpha
-from .capital_structure import MMResult, leverage_alert, mm_valuation
+from .capital_structure import CreditResult, credit_screen
+from .residual_income import IntrinsicValue, intrinsic_value, load_calibration
 from .config import DEFAULT_CONFIG, ValuationConfig
 from .momentum import MomentumResult, compute_momentum
 from .total_return import reconstruct as reconstruct_total_return
@@ -113,9 +114,11 @@ class Analysis:
     # le pilier Modigliani-Miller sature et les deux autres s'y opposent.
     buy_below: float
     sell_above: float
-    # Pourquoi la zone n'est pas calculable, le cas échéant :
-    # « pilier_absent » (aucun pilier ne dépend du cours) ou « sature »
-    # (le pilier de valorisation plafonne avant d'emporter le verdict).
+    # Pourquoi la zone n'est pas calculable. Depuis le passage au revenu
+    # résiduel, c'est toujours « modele_sans_niveau » : le modèle est ancré sur
+    # la valeur comptable, qui exclut les incorporels, et ne peut donc pas
+    # soutenir un niveau de prix — l'algo a cessé d'en émettre pour la même
+    # raison.
     buy_below_reason: str
 
     pillars: List[Pillar]
@@ -126,7 +129,8 @@ class Analysis:
 
     # Objets bruts, exposés pour les tests et un éventuel export
     alpha: Optional[AlphaResult] = None
-    mm: Optional[MMResult] = None
+    valuation: Optional[IntrinsicValue] = None
+    credit: Optional[CreditResult] = None
     momentum: Optional[MomentumResult] = None
 
 
@@ -257,130 +261,136 @@ def _build_alpha_pillar(result: Optional[AlphaResult], cfg: ValuationConfig) -> 
     )
 
 
-def _build_mm_pillar(result: Optional[MMResult], cfg: ValuationConfig) -> Pillar:
-    if result is None:
+def _build_valuation_pillar(
+    value: Optional[IntrinsicValue],
+    credit: Optional[CreditResult],
+    cfg: ValuationConfig,
+) -> Pillar:
+    """Pilier de valorisation : informatif, et volontairement SANS score.
+
+    Le modèle de revenu résiduel est ancré sur la valeur comptable, et la
+    valeur comptable ignore les incorporels : la R&D, les marques, les
+    certifications et les réseaux de distribution sont passés en charges, pas
+    capitalisés. Ils sont donc absents de la base de capital de précisément les
+    sociétés qui se traitent à des multiples élevés, et tout modèle ancré sur
+    le livre les déclare massivement surévaluées.
+
+    Ce n'est pas un défaut de réglage. L'algorithme de production l'a mesuré et
+    publié comme un RÉSULTAT NÉGATIF : avec la persistance mesurée (φ de 0,51 à
+    0,965) et un rendement de 15 % sur le capital, le modèle plafonne vers
+    1,06 à 1,56 fois la base de capital, et n'atteint 2,4 fois qu'à φ = 0,965
+    avec un rendement de 25 %. Le marché paie 1,87 fois les fonds propres en
+    médiane sur le CAC 40, et 8,63 fois pour Safran, 7,57 pour Hermès, 7,02
+    pour L'Oréal. Justifier ne serait-ce que la médiane à 15 % de rendement
+    exigerait φ = 1,004 — au-delà de 1 la série diverge, donc ce n'est
+    atteignable à aucune valeur de paramètre.
+
+    La preuve est dans l'asymétrie : sur dix positions du CAC 40, les cinq
+    VENTES obtiennent un prix cible sous le cours — ce qu'une vente veut — et
+    les cinq ACHATS sont supprimés comme étant du mauvais côté. Un modèle à
+    biais de niveau systématique ne produit des cibles valides que d'un côté.
+
+    L'algorithme s'en sert donc par CLASSEMENT, qui est stable, pour
+    sélectionner des titres — jamais pour fixer un niveau de prix. Un
+    dashboard mono-titre n'a pas de classement : ce pilier ne peut donc pas
+    rendre de verdict de valorisation ici. Il est affiché pour ce qu'il mesure
+    réellement — le rendement sur capital contre son coût — et son poids est
+    reporté sur l'alpha et le momentum.
+
+    Fabriquer une juste valeur à partir de ce modèle serait pire que de ne pas
+    en donner : c'est la conclusion que l'algo a tirée de sa propre mesure.
+    """
+    name = "Valorisation (revenu résiduel)"
+
+    if value is None:
         return Pillar(
-            key="capital_structure", name="Structure du capital (Modigliani-Miller)",
-            score=0.0, weight=cfg.w_mm, available=False, headline="n/d",
-            verdict="NEUTRE",
+            key="valuation", name=name, score=0.0, weight=cfg.w_mm,
+            available=False, headline="n/d", verdict="NEUTRE",
             explanation=(
-                "Fondamentaux comptables indisponibles : la juste valeur "
-                "Modigliani-Miller n'a pas pu être calculée."
+                "Fondamentaux comptables indisponibles : la valeur "
+                "intrinsèque n'a pas pu être estimée."
             ),
         )
 
-    threshold_pct = cfg.leverage_gap_threshold * 100
-    score = _normalise(result.divergence_pct, threshold_pct, cfg)
-
-    # Le verdict du pilier suit le score (seuil 0,5), c'est-à-dire la moitié
-    # du seuil de déclenchement plein de l'algorithme. La formulation doit
-    # refléter ces trois bandes, faute de quoi une divergence de +17 % serait
-    # étiquetée « sous-évaluée » tout en étant décrite comme neutre.
-    partial_pct = threshold_pct * cfg.verdict_threshold
-    divergence = result.divergence_pct
-
-    if divergence > threshold_pct:
-        sense = (
-            f"La juste valeur théorique dépasse la capitalisation de "
-            f"{divergence:.1f} %, au-delà du seuil de {threshold_pct:.0f} % "
-            "qui déclenche le signal d'achat de la stratégie."
-        )
-    elif divergence > partial_pct:
-        sense = (
-            f"La juste valeur théorique dépasse la capitalisation de "
-            f"{divergence:.1f} %. L'écart n'atteint pas le seuil de "
-            f"{threshold_pct:.0f} % du signal plein, mais il penche nettement "
-            "du côté de la décote."
-        )
-    elif divergence < -threshold_pct:
-        sense = (
-            f"La capitalisation dépasse la juste valeur théorique de "
-            f"{abs(divergence):.1f} %, au-delà du seuil de {threshold_pct:.0f} % "
-            "qui déclenche le signal de vente de la stratégie."
-        )
-    elif divergence < -partial_pct:
-        sense = (
-            f"La capitalisation dépasse la juste valeur théorique de "
-            f"{abs(divergence):.1f} %. L'écart n'atteint pas le seuil de "
-            f"{threshold_pct:.0f} % du signal plein, mais il penche nettement "
-            "du côté de la surcote."
-        )
-    else:
-        sense = (
-            f"L'écart de {divergence:+.1f} % reste dans la zone neutre de "
-            f"±{partial_pct:.0f} % : le marché valorise la société à peu près "
-            "comme le modèle."
+    if not value.eligible:
+        return Pillar(
+            key="valuation", name=name, score=0.0, weight=cfg.w_mm,
+            available=False, headline="non valorisée", verdict="NEUTRE",
+            explanation=value.reason,
+            details={"metric": value.metric, "reason": value.reason,
+                     "calibration": value.calibration_quarter},
         )
 
-    explanation = (
-        f"{sense} La valeur de la firme non endettée ressort à "
-        f"{_format_amount(result.unlevered_value)}, en actualisant un résultat "
-        f"d'exploitation net d'impôt de {_format_amount(result.nopat)} au taux "
-        f"de {result.discount_rate * 100:.1f} % (bêta dé-leviérisé de "
-        f"{result.unlevered_beta:.2f}), avec une croissance de "
-        f"{result.growth_start * 100:.1f} % par an convergeant vers "
-        f"{result.growth_rate * 100:.1f} % en dix ans. S'y ajoute le bouclier fiscal de la "
-        f"dette pour {_format_amount(result.pv_tax_shield)} ; s'en retranchent "
-        f"les coûts de détresse financière pour {_format_amount(result.pv_distress)} "
-        f"(probabilité de défaut à un an : {result.prob_default * 100:.2f} %, "
-        f"taux de destruction sectoriel : {result.distress_rate * 100:.0f} %), les "
-        f"coûts d'agence pour {_format_amount(result.pv_agency)}, et la dette "
-        f"nette pour {_format_amount(result.net_debt)}."
+    metric_label = "capital investi" if value.metric == "roic" else "capitaux propres communs"
+    multiple_model = (
+        value.intrinsic_equity / value.capital_base
+        if value.capital_base > 0 else float("nan")
+    )
+    multiple_market = (
+        value.market_cap / value.capital_base
+        if value.capital_base > 0 else float("nan")
     )
 
-    # Le chiffre le plus discutable du modèle, donc le plus utile à montrer :
-    # l'écart de valorisation devient une hypothèse de croissance, et non un
-    # verdict à prendre ou à laisser.
-    if math.isfinite(result.implied_growth):
-        gap = result.implied_growth - result.growth_start
-        if abs(gap) >= 0.005:
-            sense = "au-delà de" if gap > 0 else "en deçà de"
-            explanation += (
-                f" Autrement dit, le cours actuel suppose une croissance de "
-                f"{result.implied_growth * 100:.1f} % par an, soit "
-                f"{abs(gap) * 100:.1f} points {sense} ce que la société a "
-                "réalisé."
-            )
+    explanation = (
+        f"La société dégage {value.metric_value * 100:.1f} % sur son "
+        f"{metric_label}, pour un coût du capital de "
+        f"{value.cost_of_capital * 100:.1f} % : un excédent de "
+        f"{value.excess_return * 100:+.1f} points. Avec la persistance mesurée "
+        f"pour son secteur (φ = {value.persistence:.2f}, calibration "
+        f"{value.calibration_quarter}), cet excédent décroît vers zéro et la "
+        f"valeur intrinsèque ressort à {_format_amount(value.intrinsic_equity)}, "
+        f"soit {multiple_model:.2f} fois sa base de capital."
+    )
+    if math.isfinite(multiple_market):
+        explanation += (
+            f" Le marché en paie {multiple_market:.2f} fois."
+        )
+    explanation += (
+        " Cet écart ne se lit PAS comme une surévaluation : la base de capital "
+        "comptable exclut les incorporels — R&D, marques, certifications, "
+        "réseaux de distribution sont passés en charges et non capitalisés — "
+        "donc un modèle ancré sur le livre déclare surévaluée toute société "
+        "dont la valeur est incorporelle. Mesuré par l'algorithme de "
+        "production : justifier le multiple médian du CAC 40 exigerait une "
+        "persistance supérieure à 1, valeur à laquelle la série diverge. Ce "
+        "pilier ne rend donc pas de verdict et son poids est reporté sur les "
+        "deux autres ; il mesure la qualité du rendement sur capital, pas le "
+        "prix."
+    )
+
+    headline = f"{value.metric_value * 100:.1f} % vs {value.cost_of_capital * 100:.1f} %"
+
+    details = {
+        "metric": value.metric,
+        "capital_base": value.capital_base,
+        "metric_value": value.metric_value,
+        "cost_of_capital": value.cost_of_capital,
+        "excess_return": value.excess_return,
+        "persistence": value.persistence,
+        "intrinsic_equity": value.intrinsic_equity,
+        "divergence_pct": value.divergence_pct,
+        "multiple_model": multiple_model,
+        "multiple_market": multiple_market,
+        "calibration": value.calibration_quarter,
+        "scores_verdict": False,
+    }
+    if credit is not None:
+        details.update({
+            "interest_coverage": credit.interest_coverage,
+            "prob_default": credit.prob_default,
+            "leverage_ratio": credit.leverage_ratio,
+            "credit_risk": credit.credit_risk,
+            "credit_reason": credit.credit_reason,
+            "unlevered_beta": credit.unlevered_beta,
+        })
 
     return Pillar(
-        key="capital_structure",
-        name="Structure du capital (Modigliani-Miller)",
-        score=score,
-        weight=cfg.w_mm,
-        available=True,
-        headline=f"{result.divergence_pct:+.1f} %",
-        verdict=_pillar_verdict(score),
+        key="valuation", name=name, score=0.0, weight=cfg.w_mm,
+        available=False,          # informatif : il ne pèse pas sur le verdict
+        headline=headline,
+        verdict="NEUTRE",
         explanation=explanation,
-        details={
-            "divergence_pct": result.divergence_pct,
-            "threshold_pct": threshold_pct,
-            "fair_equity_value": result.fair_equity_value,
-            "nopat": result.nopat,
-            "unlevered_value": result.unlevered_value,
-            "unlevered_beta": result.unlevered_beta,
-            "discount_rate": result.discount_rate,
-            "growth_rate": result.growth_rate,
-            "growth_start": result.growth_start,
-            "implied_growth": (
-                result.implied_growth
-                if math.isfinite(result.implied_growth) else None
-            ),
-            "sensitivity_grid": result.sensitivity_grid,
-            "market_cap": result.market_cap,
-            "net_debt": result.net_debt,
-            "pv_tax_shield": result.pv_tax_shield,
-            "pv_distress": result.pv_distress,
-            "pv_agency": result.pv_agency,
-            "prob_default": result.prob_default,
-            "credit_spread": result.credit_spread,
-            "distress_rate": result.distress_rate,
-            "leverage_ratio": result.leverage_ratio,
-            "interest_coverage": (
-                result.interest_coverage
-                if math.isfinite(result.interest_coverage) else None
-            ),
-            "sector": result.sector,
-        },
+        details=details,
     )
 
 
@@ -601,9 +611,11 @@ def _valuation_pillar(
     quote_currency: str,
     monthly_prices: pd.Series,
     alpha_result: Optional[AlphaResult],
+    risk_free: float,
+    calibration: dict,
     cfg: ValuationConfig,
-) -> tuple[float, float, float, Optional[MMResult], List[str], Optional[Callable[[float], float]]]:
-    """Calcule la juste valeur MM en ramenant tout dans la devise des comptes.
+) -> tuple[float, float, Optional[IntrinsicValue], Optional[CreditResult], List[str]]:
+    """Valeur intrinsèque et solidité du bilan, dans la devise des comptes.
 
     Deux pièges spécifiques aux titres étrangers :
 
@@ -619,9 +631,9 @@ def _valuation_pillar(
         connaît le titre coté, et la reconstitution n'intervient qu'à défaut,
         avec un avertissement.
 
-    Renvoie (capitalisation dans la devise de COTATION — celle que l'utilisateur
-    voit à côté du cours —, juste valeur par action, capitalisation dans la
-    devise des comptes, résultat MM, messages).
+    Renvoie (capitalisation dans la devise de COTATION — celle que
+    l'utilisateur voit à côté du cours —, capitalisation dans la devise des
+    comptes, valeur intrinsèque, écran de crédit, messages).
     """
     notes: List[str] = []
     accounting_currency = (accounting.currency or quote_currency).upper()
@@ -648,10 +660,10 @@ def _valuation_pillar(
                 )
         else:
             notes.append(
-                "Capitalisation boursière indisponible : la juste valeur "
-                "Modigliani-Miller n'a pas pu être calculée."
+                "Capitalisation boursière indisponible : la valeur intrinsèque "
+                "n'a pas pu être estimée."
             )
-            return float("nan"), float("nan"), float("nan"), None, notes, None
+            return float("nan"), float("nan"), None, None, notes
 
     # Capitalisation telle qu'elle sera AFFICHÉE, dans la devise de cotation :
     # la montrer en euros sous un symbole dollar induirait en erreur.
@@ -667,17 +679,17 @@ def _valuation_pillar(
             notes.append(
                 f"Comptes en {accounting_currency}, capitalisation en "
                 f"{market_cap_currency}, et taux de change indisponible : "
-                "la juste valeur Modigliani-Miller n'a pas pu être calculée."
+                "la valeur intrinsèque n'a pas pu être estimée."
             )
-            return display_cap, float("nan"), float("nan"), None, notes, None
+            return display_cap, float("nan"), None, None, notes
         market_cap = market_cap * rate
 
     if not math.isfinite(market_cap) or market_cap <= 0:
         notes.append(
-            "Capitalisation boursière inexploitable : la juste valeur "
-            "Modigliani-Miller n'a pas pu être calculée."
+            "Capitalisation boursière inexploitable : la valeur intrinsèque "
+            "n'a pas pu être estimée."
         )
-        return display_cap, float("nan"), float("nan"), None, notes, None
+        return display_cap, float("nan"), None, None, notes
 
     # ── Volatilité des capitaux propres, pour le modèle de Merton ──────── #
     recent = monthly_prices.pct_change(fill_method=None).dropna().tail(cfg.lookback_months)
@@ -690,10 +702,10 @@ def _valuation_pillar(
         if alpha_result is not None else float("nan")
     )
 
-    # Le nombre d'actions sert à ramener la juste valeur à un prix. Il doit
+    # Le nombre d'actions ramène la valeur intrinsèque à un prix. Il doit
     # correspondre au titre COTÉ : on le déduit de la capitalisation et du
     # cours, tous deux relatifs au même titre, plutôt que du chiffre SEC qui
-    # porte sur les actions ordinaires.
+    # porte sur les actions ordinaires — un ADR Toyota représente dix actions.
     implied_shares = float("nan")
     if math.isfinite(price) and price > 0:
         price_in_accounting = price
@@ -705,50 +717,22 @@ def _valuation_pillar(
 
     fundamentals_row = accounting.to_dict()
 
-    def revalue(candidate_price: float) -> float:
-        """Juste valeur par action si le titre cotait `candidate_price`.
+    # ── Écran de crédit : fragilité du bilan, et bêta d'actif ──────────── #
+    credit = credit_screen(fundamentals_row, market_cap, equity_vol, levered_beta, cfg)
+    if credit is not None:
+        notes.extend(credit.notes)
+        if credit.credit_risk:
+            notes.append("Risque de crédit : " + credit.credit_reason)
 
-        La juste valeur n'est pas tout à fait indépendante du cours : la
-        dé-leviérisation de Hamada prend D/E en valeur de marché, et le modèle
-        de Merton une valeur de firme qui contient la capitalisation. Résoudre
-        le prix d'équilibre demande donc d'itérer, pas de diviser une fois.
-        """
-        if not (math.isfinite(candidate_price) and candidate_price > 0
-                and math.isfinite(implied_shares) and implied_shares > 0):
-            return float("nan")
-        candidate_cap = implied_shares * candidate_price
-        candidate = mm_valuation(
-            fundamentals_row, candidate_cap, equity_vol,
-            implied_shares, levered_beta, cfg,
-        )
-        return candidate.fair_value_per_share if candidate is not None else float("nan")
-
-    result = mm_valuation(
-        fundamentals_row, market_cap, equity_vol,
-        implied_shares, levered_beta, cfg,
+    # ── Valeur intrinsèque par le revenu résiduel ──────────────────────── #
+    beta_asset = credit.unlevered_beta if credit is not None else float("nan")
+    value = intrinsic_value(
+        accounting, market_cap, beta_asset, risk_free, calibration,
+        implied_shares, cfg,
     )
+    notes.extend(value.notes)
 
-    if result is None:
-        notes.append(
-            "Juste valeur Modigliani-Miller non calculable : le résultat "
-            "d'exploitation sur 12 mois glissants est négatif ou nul, une "
-            "valorisation par perpétuité n'aurait pas de sens."
-        )
-        return display_cap, float("nan"), market_cap, None, notes, None
-
-    notes.extend(result.notes)
-    alert = leverage_alert(result, accounting.ebit, accounting.total_debt, cfg)
-    if alert:
-        notes.append(alert)
-
-    # La juste valeur par action revient dans la devise de cotation, pour être
-    # comparable au cours affiché.
-    fair_value = result.fair_value_per_share
-    if math.isfinite(fair_value) and accounting_currency != quote_currency:
-        rate = fx_provider.latest_rate(accounting_currency, quote_currency, cfg)
-        fair_value = fair_value * rate if rate is not None else float("nan")
-
-    return display_cap, fair_value, market_cap, result, notes, revalue
+    return display_cap, market_cap, value, credit, notes
 
 
 def _no_prices_message(symbol: str, failures: Dict[str, str]) -> str:
@@ -808,72 +792,6 @@ def _pillar_weights(pillars: List[Pillar], crash_regime: bool,
         weights["momentum"] = weights.get("momentum", 0.0) - transfer
         weights["alpha"] = weights.get("alpha", 0.0) + transfer
     return weights
-
-
-def _price_for_score(
-    target: float,
-    pillars: List[Pillar],
-    weights: Dict[str, float],
-    revalue: Optional[Callable[[float], float]],
-    current_price: float,
-    cfg: ValuationConfig,
-) -> tuple[float, str]:
-    """Cours auquel le score COMPOSITE atteindrait `target`.
-
-    Les seuils de l'algorithme portent sur un score sans dimension, or c'est un
-    cours que l'on regarde. Traduire l'un dans l'autre demande de répondre à :
-    « à quel prix ce titre basculerait-il ? »
-
-    Un seul pilier dépend du cours du jour. L'alpha mesure soixante mois de
-    performance passée et le momentum douze mois arrêtés il y a un mois : un
-    prix hypothétique aujourd'hui ne réécrit pas cette histoire. C'est donc la
-    juste valeur Modigliani-Miller, seule à confronter l'entreprise à son cours,
-    qui porte la variation — les deux autres piliers gardent leur contribution.
-
-    Renvoie (cours, raison). Le cours vaut NaN dans deux cas bien distincts,
-    que la raison sépare : soit aucun pilier ne dépend du cours — le pilier
-    Modigliani-Miller est indisponible, faute de fondamentaux —, soit il est
-    disponible mais sature avant d'emporter le verdict, les deux autres
-    piliers s'y opposant. Les confondre sous un même « hors d'atteinte »
-    laisserait croire à un jugement du modèle là où il n'y a qu'une donnée
-    manquante.
-    """
-    available = [p for p in pillars if p.available]
-    mm = next((p for p in available if p.key == "capital_structure"), None)
-    if mm is None or revalue is None:
-        return float("nan"), "pilier_absent"
-
-    total_weight = sum(weights[p.key] for p in available)
-    mm_weight = weights.get("capital_structure", 0.0)
-    if total_weight <= 0 or mm_weight <= 0:
-        return float("nan"), "pilier_absent"
-
-    # Contribution figée des piliers insensibles au cours.
-    fixed = sum(p.score * weights[p.key] for p in available if p.key != "capital_structure")
-
-    needed = (target * total_weight - fixed) / mm_weight
-    if abs(needed) > cfg.score_clip:
-        # Au-delà du bornage, le pilier sature : aucun cours ne suffit.
-        return float("nan"), "sature"
-
-    # Score du pilier → écart de valorisation visé.
-    divergence = needed * cfg.leverage_gap_threshold
-
-    # La juste valeur dépend faiblement du cours (Hamada, Merton) : on itère.
-    price = current_price
-    for _ in range(8):
-        fair = revalue(price)
-        if not math.isfinite(fair) or fair <= 0:
-            return float("nan"), "non_resolu"
-        candidate = fair / (1.0 + divergence)
-        if not math.isfinite(candidate) or candidate <= 0:
-            return float("nan"), "non_resolu"
-        converged = abs(candidate / price - 1.0) < 1e-4
-        price = candidate
-        if converged:
-            break
-
-    return float(price), "atteignable"
 
 
 def analyze(ticker: str, cfg: ValuationConfig = DEFAULT_CONFIG) -> Analysis:
@@ -1038,10 +956,26 @@ def analyze(ticker: str, cfg: ValuationConfig = DEFAULT_CONFIG) -> Analysis:
             regression_prices, factors_provider.market_returns(factor_frame), cfg,
         )
 
-    # ── 4. Juste valeur Modigliani-Miller ──────────────────────────────── #
-    mm_result: Optional[MMResult] = None
-    fair_value = float("nan")
-    revalue: Optional[Callable[[float], float]] = None
+    # ── 4. Valeur intrinsèque et solidité du bilan ─────────────────────── #
+    intrinsic: Optional[IntrinsicValue] = None
+    credit: Optional[CreditResult] = None
+
+    # Le taux sans risque est MESURÉ sur la dernière observation du facteur RF,
+    # et non supposé. La moyenne de la fenêtre serait fausse : elle recouvre la
+    # décennie de taux nuls (1,38 % annualisé contre 3,72 % aujourd'hui).
+    risk_free = cfg.risk_free_rate_annual
+    if factor_frame is not None and "RF" in getattr(factor_frame, "columns", []):
+        rf_series = factor_frame["RF"].dropna()
+        if len(rf_series):
+            risk_free = float(rf_series.iloc[-1]) * 12.0
+            sources["taux sans risque"] = "facteur RF de Kenneth French"
+
+    calibration = load_calibration(cfg)
+    if not calibration:
+        warnings.append(
+            "Archive de calibration introuvable : le pilier de valorisation "
+            "est indisponible."
+        )
 
     # La capitalisation vient du titre coté : elle est connue même sans
     # comptes, ce qui est le cas d'une cotation locale hors périmètre SEC.
@@ -1049,16 +983,16 @@ def analyze(ticker: str, cfg: ValuationConfig = DEFAULT_CONFIG) -> Analysis:
     market_cap = quote.market_cap if quote is not None else float("nan")
 
     if accounting is not None:
-        market_cap, fair_value, _mm_cap, mm_result, mm_notes, revalue = _valuation_pillar(
+        market_cap, _accounting_cap, intrinsic, credit, value_notes = _valuation_pillar(
             accounting, quote, history, price, quote_currency,
-            monthly_prices, alpha_result, cfg,
+            monthly_prices, alpha_result, risk_free, calibration, cfg,
         )
-        warnings.extend(mm_notes)
+        warnings.extend(value_notes)
 
     # ── 5. Piliers, score composite, verdict ───────────────────────────── #
     pillars = [
         _build_alpha_pillar(alpha_result, cfg),
-        _build_mm_pillar(mm_result, cfg),
+        _build_valuation_pillar(intrinsic, credit, cfg),
         _build_momentum_pillar(momentum_result, cfg),
     ]
 
@@ -1066,26 +1000,37 @@ def analyze(ticker: str, cfg: ValuationConfig = DEFAULT_CONFIG) -> Analysis:
     composite = _combine(pillars, crash_regime, cfg)
     verdict, label = _verdict_from_score(composite, cfg)
 
-    upside = (
-        (fair_value / price - 1.0) * 100.0
-        if math.isfinite(fair_value) and math.isfinite(price) and price > 0
-        else float("nan")
-    )
+    # ── Prix cible : AUCUN, et c'est volontaire ────────────────────────── #
+    # Le seul pilier qui estimait un niveau de prix était la valorisation, et
+    # son niveau est dominé par l'absence des incorporels dans la base de
+    # capital comptable (voir `_build_valuation_pillar`). L'algorithme de
+    # production a mesuré la conséquence sur le CAC 40 — Schneider cours
+    # 236,05 cible 51,42, Safran 313,30 / 54,61, L'Oréal 443,80 / 102,14 — et a
+    # cessé d'émettre un prix cible que ce modèle ne peut pas soutenir, en
+    # affichant la raison à la place. Un prix cible fabriqué est pire que pas
+    # de prix cible.
+    #
+    # L'alpha et le momentum ne fixent pas de niveau non plus : ils mesurent
+    # des RENDEMENTS sur soixante et douze mois, invariants au cours du jour.
+    # Il n'existe donc aucun cours auquel le verdict basculerait, et prétendre
+    # le contraire reviendrait à inventer une zone d'achat.
+    fair_value = float("nan")
+    upside = float("nan")
+    buy_below_price = float("nan")
+    sell_above_price = float("nan")
+    buy_reason = "modele_sans_niveau"
 
-    # Bornes en prix du verdict, tous piliers confondus : au-dessous de la
-    # première le composite passe en « sous-évaluée », au-dessus de la seconde
-    # en « sur-évaluée ».
-    weights = _pillar_weights(pillars, crash_regime, cfg)
-    buy_below_price, buy_reason = _price_for_score(
-        cfg.verdict_threshold, pillars, weights, revalue, price, cfg,
-    )
-    sell_above_price, _sell_reason = _price_for_score(
-        -cfg.verdict_threshold, pillars, weights, revalue, price, cfg,
-    )
-
+    # Le pilier de valorisation ne score pas (voir `_build_valuation_pillar`) :
+    # sans facteurs Fama-French, l'alpha et le momentum tombent aussi, et il ne
+    # reste RIEN pour rendre un verdict. Mieux vaut le dire que publier « au
+    # juste prix » sans la moindre mesure derrière.
     if not [p for p in pillars if p.available]:
+        detail = " ".join(w for w in warnings if "Fama-French" in w) or ""
         raise TickerError(
-            f"Aucun pilier d'analyse n'a pu être calculé pour « {symbol} »."
+            f"Aucun pilier d'analyse n'a pu être calculé pour « {symbol} ». "
+            + (detail or "L'alpha et le momentum exigent les facteurs "
+                         "Fama-French, et le pilier de valorisation ne rend "
+                         "pas de verdict à lui seul.")
         )
 
     return Analysis(
@@ -1113,6 +1058,7 @@ def analyze(ticker: str, cfg: ValuationConfig = DEFAULT_CONFIG) -> Analysis:
         computed_at=pd.Timestamp.now("UTC").strftime("%Y-%m-%d %H:%M UTC"),
         elapsed_seconds=round(time.perf_counter() - started, 2),
         alpha=alpha_result,
-        mm=mm_result,
+        valuation=intrinsic,
+        credit=credit,
         momentum=momentum_result,
     )

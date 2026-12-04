@@ -36,134 +36,135 @@ piliers disponibles, et l'indice de fiabilité affiché baisse en conséquence.
 
 ---
 
-## 2. La circularité du modèle Modigliani-Miller d'origine
+## 2. Modigliani-Miller retiré, le revenu résiduel à sa place
 
-### Le constat
+### 2.1 Pourquoi MM ne pouvait pas valoriser
 
-`taurus/capital_structure.py` calcule, dans cet ordre :
-
-```python
-pv_tax_shield = tax_rate * interest / (rf + spread)
-VU  = market_cap + net_debt - pv_tax_shield
-VL  = VU + pv_tax_shield - pv_distress - pv_agency
-VL_equity  = VL - net_debt
-divergence = (VL_equity - market_cap) / market_cap
-```
-
-En substituant :
+L'algorithme de production calculait la valeur de la firme non endettée depuis
+la capitalisation :
 
 ```
-VL          = market_cap + net_debt − détresse − agence
-VL_equity   = market_cap − détresse − agence
-divergence  = −(détresse + agence) / market_cap
+V_U = capitalisation + dette nette − VA(bouclier fiscal)
+V_L = V_U + VA(bouclier fiscal) − VA(détresse) − VA(agence)
 ```
 
-Le bouclier fiscal s'annule : il est retranché dans `VU` puis rajouté dans
-`VL`. La divergence ne dépend donc **que de deux frottements positifs**, et
-elle est **toujours négative ou nulle**.
-
-### Vérification numérique
-
-Exécution de `taurus.capital_structure._mm_valuation` sur quatre profils :
-
-| Cas | Divergence | VA détresse | VA agence | P(défaut) |
-|---|---|---|---|---|
-| Technologie peu endettée | −0,001 % | 1,7 × 10⁷ | 0 | 0,0000 |
-| Service public très endetté | −0,011 % | 1,7 × 10⁷ | 0 | 0,0004 |
-| Valeur délaissée | −2,785 % | 5,7 × 10⁷ | 5,0 × 10⁸ | 0,0057 |
-| Société en détresse | −53,559 % | 2,7 × 10⁸ | 8,0 × 10⁸ | 0,0798 |
-
-Le seuil d'achat (`divergence > +25 %`) est **inatteignable**.
-
-### Conséquence sur la stratégie de production
-
-Dans `strategy.py:_binary_signal` :
-
-```python
-under_tickers = mm_df[mm_df["underleveraged"]].index   # toujours vide
-mm_underval_ratio = len(under_tickers) / max(len(alpha_df), 1)   # toujours 0
-if mm_underval_ratio >= MM_MIN_RATIO:   # 0 >= 0,10 → jamais vrai
-    ...
-else:
-    q70 = alpha_df["alpha_tstat"].quantile(0.70)
-    long_candidates = alpha_df[alpha_df["alpha_tstat"] >= q70].index
-```
-
-La branche de repli est donc systématiquement empruntée : **la jambe longue de
-la stratégie est sélectionnée sur le seul alpha**, le pilier Modigliani-Miller
-n'y contribuant pas.
-
-Côté court, l'écran reste opérant : `overleveraged` se déclenche quand
-détresse + agence dépassent 25 % de la capitalisation, ainsi que par les deux
-garde-fous de solvabilité (couverture des intérêts inférieure à 1,5× ; EBIT
-négatif avec dette). Le pilier fonctionne donc comme un **filtre de risque de
-faillite**, pas comme une mesure de valorisation.
-
-La même correction a été portée dans l'algorithme de production
-(`Trading-strategy-Taurus`, branche `claude/confident-brahmagupta-7uh32s`), où
-elle change la composition de la jambe longue et les niveaux de take-profit :
-les back-tests publiés doivent y être relancés.
-
-### La correction retenue ici
-
-La valeur non endettée est estimée à partir des **fondamentaux seuls**, par la
-valeur actuelle ajustée :
+Le bouclier fiscal s'annule entre les deux lignes et la capitalisation
+disparaît, laissant
 
 ```
-NOPAT = EBIT₁₂ₘ × (1 − τ)
-β_U   = β_L / (1 + (1 − τ) · D/E)
-r_U   = rf + β_U × prime de risque actions
-V_U   = NOPAT × (1 + g) / (r_U − g)
-
-V_L                        = V_U + VA(bouclier) − VA(détresse) − agence
-capitaux propres théoriques = V_L − dette nette
+divergence = −(VA détresse + VA agence) / capitalisation
 ```
 
-Le bêta `β_L` provient de la régression Fama-French du pilier 1 : même titre,
-même fenêtre, donc un bêta cohérent avec l'alpha affiché à côté.
+vérifié sur le code à 1,4·10⁻¹⁴. Les deux termes survivants sont positifs par
+construction : **l'écart est toujours ≤ 0**. Sur le S&P 500, « sous-évaluée »
+n'est jamais sortie — 0 fois sur 482 — et l'écart va de −0,00 % à −1,32 %.
+Retirer complètement l'écran de la sélection déplace le Sharpe de 0,00 sur les
+quatre univers de l'algo.
 
-Les trois frottements sont repris **à l'identique** de l'algorithme de
-production, y compris les taux de destruction sectoriels et la probabilité de
-défaut de Merton sous loi de Student.
+Le dashboard avait contourné le problème en estimant V_U depuis les
+fondamentaux, par valeur actuelle ajustée. Cette estimation fonctionnait, mais
+elle reposait sur une perpétuité à deux étages dont la croissance de départ est
+l'hypothèse la plus structurante, et une perpétuité de NOPAT n'a rien à dire
+d'une banque, d'une foncière, ni d'une société à capitaux propres négatifs.
 
-### Dette risquée : pourquoi Hamada seul ne suffit pas
+### 2.2 Ce que MM garde : un écran de crédit
 
-La forme classique de Hamada, `β_U = β_L / (1 + (1 − τ)·D/E)`, suppose une dette
-**sans risque**. Chez une société très endettée, cette hypothèse abaisse
-beaucoup trop `β_U`, donc `r_U`, et gonfle la perpétuité : le modèle
-récompenserait l'endettement — précisément l'inversion que la comparaison au
-niveau des capitaux propres cherche à éviter. Une société à `D/E = 1,5` avec
-`β_L = 0,95` se dé-leviérise en `β_U = 0,44`, un bêta d'actif inférieur à celui
-d'un service public pour une cyclique endettée.
+Non pas « cette entreprise est mal valorisée » — il prend le cours en entrée —
+mais « ce bilan est fragile », à partir de trois lectures indépendantes :
 
-Le moteur utilise donc la forme complète, qui attribue à la dette son propre
-risque systématique :
+1. la couverture des intérêts (EBIT / charge d'intérêts, seuil 1,5×) ;
+2. une perte d'exploitation chez une société endettée ;
+3. la probabilité de défaut de Merton (loi de Student, ν = 5, seuil 20 %).
+
+Les deux premières ne s'appliquent pas aux prêteurs : la charge d'intérêts
+d'une banque est le coût de sa matière première. Mesuré en direct : JPM 0,76×,
+BAC 0,51×, GS 0,33×, WFC 0,77× — le test condamnerait le secteur entier.
+Assureurs et foncières portent un levier structurellement élevé pour des
+raisons du même ordre ; ces secteurs sont screenés sur la seule probabilité de
+défaut.
+
+### 2.3 Le revenu résiduel (Ohlson / Penman)
 
 ```
-β_U = (E·β_L + D(1 − τ)·β_D) / (E + D(1 − τ))
+V = B + B × (R0 − r) × q / (1 − q),      q = φ / (1 + r)
 ```
 
-`β_D` se déduit du spread de crédit déjà calculé. Une prime de crédit ne
-rémunère qu'en partie le risque systématique — le reste couvre la perte
-attendue en cas de défaut et l'illiquidité — et en retenir la moitié est
-l'approximation usuelle (Cooper & Davydenko, 2007), plafonnée à 0,4 : au-delà,
-la créance se comporte comme une action et la séparation dette / capitaux
-propres perd son sens.
+B la base de capital, R0 le rendement courant, r son coût, φ la persistance
+mesurée de l'excédent par secteur. Comme φ < 1 < 1 + r, la série converge en
+forme fermée : **aucun horizon à choisir**, et un seul paramètre non mesuré.
 
-### Ce que la correction ne supprime pas
+La base de capital est assignée par les données, pas par un manuel, sur la
+persistance mesurée par secteur :
 
-Un couplage résiduel subsiste : la dé-leviérisation de Hamada prend `D/E` en
-**valeur de marché** des capitaux propres, comme le veut la pratique — la
-valeur comptable est déformée par les rachats d'actions, au point de devenir
-négative. Un cours plus élevé abaisse donc `D/E`, relève `β_U` et `r_U`, et
-abaisse la valeur actualisée.
+- **ROIC** = EBIT × (1 − taux effectif) / capital investi (D + E − C),
+  actualisé au coût du capital non endetté. Insensible aux rachats d'actions —
+  un rachat sur trésorerie déplace E de −X et C de −X. Mesuré côté algo : le
+  rendement de Home Depot passe de 122 % sur capitaux propres à 20,8 % sur
+  capital investi, celui de Boeing de 164 % à 11,8 %, et McDonald's, Lowe's et
+  Starbucks, à capitaux propres négatifs et donc sans ROE, reviennent à
+  19-25 %. La dispersion transversale tombe de 57,8 points à 19,7 : deux tiers
+  de l'écart du ROE était du bruit de structure financière.
+- **ROE** = résultat attribuable aux actionnaires ordinaires / capitaux propres
+  communs moyens, actualisé au coût des fonds propres avec levier. Conservé là
+  où les données le disent, les prêteurs inclus — le capital investi n'est pas
+  défini pour une banque.
+- **Les services publics n'obtiennent ni l'un ni l'autre** : φ = −0,21 avec
+  R² = 0,065 sur le ROE, R² = 0,147 sur le ROIC. Un rendement régulé est fixé
+  par le régulateur, donc les écarts transversaux ne persistent pas.
 
-Ce couplage est d'un ordre de grandeur inférieur à celui du modèle d'origine
-(un cours triplé déplace `V_U` de moins de 10 %, contre 100 % auparavant) et il
-joue dans le sens **stabilisant** : il renforce le signal au lieu de l'annuler.
-Un test le vérifie (`test_valuation_is_independent_of_market_price`).
+La calibration est produite par l'algo (`taurus/valuation.py --mode calibrate`)
+et **lue** par le dashboard : elle exige un panel de plusieurs centaines de
+sociétés, qu'une analyse mono-titre n'a pas. La procédure est figée, les
+nombres sont réestimés par trimestre et archivés avec leur date.
 
----
+Les secteurs de la calibration viennent de yfinance, ceux du dashboard du code
+SIC en nomenclature GICS. Sans la table de correspondance de
+`residual_income.calibration_key`, **aucun** titre du dashboard ne serait
+valorisé ; un test vérifie que les onze secteurs GICS y trouvent leur
+équivalent.
+
+### 2.4 Ce pilier ne rend pas de verdict, et c'est mesuré
+
+La base de capital comptable **exclut les incorporels** : R&D, marques,
+certifications et réseaux de distribution sont passés en charges, pas
+capitalisés. Ils manquent donc au capital de précisément les sociétés qui se
+traitent à des multiples élevés, et tout modèle ancré sur le livre les déclare
+massivement surévaluées.
+
+Ce n'est pas un défaut de réglage. Avec la persistance mesurée (φ de 0,51 à
+0,965) et 15 % de rendement sur le capital, le modèle plafonne vers 1,06 à
+1,56 fois la base de capital, et n'atteint 2,4 fois qu'à φ = 0,965 avec 25 % de
+rendement. Le marché paie 1,87 fois les fonds propres en médiane sur le CAC 40,
+et 8,63 fois pour Safran, 7,57 pour Hermès, 7,02 pour L'Oréal, 5,64 pour
+Schneider. Justifier ne serait-ce que la médiane à 15 % de rendement exigerait
+φ = 1,004 — au-delà de 1 la série diverge, donc ce n'est atteignable à aucune
+valeur de paramètre.
+
+La preuve est dans l'asymétrie : sur dix positions du CAC 40 de l'algo, les
+cinq VENTES obtiennent un prix cible sous le cours — ce qu'une vente veut — et
+les cinq ACHATS sont supprimés comme étant du mauvais côté. Un modèle à biais
+de niveau systématique ne produit des cibles valides que d'un côté.
+
+L'algo s'en sert donc par **classement**, qui est stable, pour sélectionner des
+titres — jamais pour fixer un niveau de prix. Un dashboard mono-titre n'a pas
+de classement : le pilier est donc affiché pour ce qu'il mesure réellement — le
+rendement sur capital contre son coût — **avec un score nul et son poids de
+30 % reporté sur l'alpha et le momentum**.
+
+Portage vérifié contre l'algorithme de production sur dix titres : AAPL
+−90,1 % contre −90,3 %, JPM −54,3 % contre −55,0 %, XOM −58,0 % contre −58,8 %.
+Les écarts résiduels viennent du bêta, estimé par secteur côté algo et sur le
+seul titre côté dashboard.
+
+### 2.5 Écart assumé : le bêta d'actif
+
+L'algo estime le bêta d'actif par SECTEUR, en mutualisant les observations de
+toutes les sociétés du secteur puis en dé-leviérisant par le D/E médian. Le
+dashboard ne voit qu'un titre : il dé-leviérise le bêta Fama-French de ce titre
+par son propre D/E. Le résultat est plus bruité et porte l'histoire de levier
+de cette société — quelques dizaines de points de base sur le coût du capital,
+donc quelques pourcents sur la valeur. C'est inhérent à une analyse mono-titre.
+
 
 ## 3. Paramètres exogènes et sensibilité
 
@@ -519,45 +520,40 @@ indice n'étant pas un prix de marché.
 
 ---
 
-## 7. La zone d'achat
+## 7. Ni juste valeur ni zone d'achat
 
-Les seuils du verdict portent sur un score sans dimension, or c'est un cours
-que l'on regarde. Le dashboard traduit donc le seuil en prix : **à quel cours
-ce titre basculerait-il en « sous-évaluée » ?**
+Le dashboard n'en affiche plus, et c'est délibéré.
 
-Un seul pilier dépend du cours du jour. L'alpha mesure soixante mois de
-performance passée, le momentum douze mois arrêtés il y a un mois : un prix
-hypothétique aujourd'hui ne réécrit pas cette histoire. C'est donc la juste
-valeur Modigliani-Miller, seule à confronter l'entreprise à son cours, qui
-porte la variation, les deux autres piliers conservant leur contribution.
+Le seul pilier qui estimait un niveau de prix était la valorisation. Depuis le
+passage au revenu résiduel, son niveau est dominé par l'absence des
+incorporels dans la base de capital comptable (§ 2.4). L'algorithme de
+production a mesuré la conséquence sur le CAC 40 à 1 M€ de NAV :
 
-La résolution est itérative, non analytique : la juste valeur n'est pas tout à
-fait indépendante du cours, puisque la dé-leviérisation de Hamada prend D/E en
-valeur de marché et que le modèle de Merton fait entrer la capitalisation dans
-la valeur de firme. Huit itérations suffisent largement à converger.
+| Titre | Cours d'entrée | Prix cible | Écart |
+|---|---|---|---|
+| Schneider | 236,05 | 51,42 | −78 % |
+| Safran | 313,30 | 54,61 | −83 % |
+| L'Oréal | 443,80 | 102,14 | −77 % |
 
-### Quand aucun cours ne suffit — deux cas à ne pas confondre
+Un take-profit d'achat sous son propre stop fermerait la position à perte à la
+seconde où il s'exécute. L'algo a donc cessé d'émettre un prix cible que ce
+modèle ne peut pas soutenir, et affiche la raison à la place — une colonne
+« Sans prix cible » dans sa feuille d'ordres. Le dashboard suit : **un prix
+cible fabriqué est pire que pas de prix cible**.
 
-**Le pilier de valorisation sature.** Il pèse 0,30 et son score est borné à ±2 :
-il ne peut apporter que 0,60 au composite, pour un seuil de verdict à 0,50. Si
-les deux autres piliers contribuent ensemble moins de −0,10, aucune décote, si
-profonde soit-elle, ne fait basculer le verdict. C'est une information : elle
-dit que la valorisation n'est pas ce qui retient le modèle.
+L'alpha et le momentum ne fixent pas de niveau non plus : ils mesurent des
+RENDEMENTS sur quarante-huit et douze mois, invariants au cours du jour. Il
+n'existe donc aucun cours auquel le verdict basculerait, et prétendre le
+contraire reviendrait à inventer une zone d'achat. Le champ
+`buy_below_reason` vaut désormais toujours `modele_sans_niveau`.
 
-**Le pilier de valorisation est absent.** Sans fondamentaux — une cotation
-locale hors périmètre SEC, sans clé d'API — aucun pilier ne dépend du cours du
-jour, et il n'y a donc rien à résoudre. Ce n'est pas un jugement du modèle,
-c'est une donnée manquante.
+Ce qui s'affiche à la place : le **rendement sur capital contre son coût**, et
+l'excédent entre les deux. C'est ce que le pilier mesure réellement.
 
-Les confondre sous un même libellé laisserait lire un verdict là où il n'y en a
-pas. Le dashboard les distingue : « hors d'atteinte » pour la saturation, « non
-calculable » pour l'absence, chacun avec son explication au survol.
+Retrouver un niveau de prix exigerait soit de capitaliser les incorporels dans
+la base de capital, soit d'ancrer le prix cible sur autre chose que la valeur
+intrinsèque.
 
-Sur un échantillon de douze grandes capitalisations américaines, la zone est
-calculable dans la moitié des cas, saturée dans l'autre. Hors périmètre SEC,
-elle n'est jamais calculable sans clé d'API.
-
----
 
 ## 8. Diagnostic des sources
 

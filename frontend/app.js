@@ -114,52 +114,47 @@ function renderVerdict(data) {
   el("gauge-needle").style.left = `${((clamped + 2) / 4) * 100}%`;
 
   el("metric-price").textContent = formatPrice(data.price, data.currency);
-  el("metric-fair").textContent  = formatPrice(data.fair_value, data.currency);
+  /* À la place de la juste valeur : le rendement sur capital contre son coût.
+     C'est ce que le pilier de valorisation mesure réellement. */
+  const valuation = (data.pillars || []).find((p) => p.key === "valuation");
+  const vd = (valuation && valuation.details) || {};
+  el("metric-fair").textContent = vd.metric_value != null && vd.cost_of_capital != null
+    ? `${formatPercent(vd.metric_value * 100, 1)} vs ${formatPercent(vd.cost_of_capital * 100, 1)}`
+    : "—";
 
   const upside = el("metric-upside");
-  upside.textContent = formatPercent(data.upside_pct);
-  upside.className = data.upside_pct === null ? ""
-    : data.upside_pct > 0 ? "positive" : "negative";
-
-  /* La zone d'achat traduit en COURS le seuil du verdict, tous piliers
-     confondus : le prix auquel le score composite passerait en
-     « sous-évaluée ». Un seul pilier dépend du cours du jour — la juste
-     valeur Modigliani-Miller ; l'alpha porte sur soixante mois passés et le
-     momentum sur douze mois arrêtés il y a un mois, qu'un prix hypothétique
-     aujourd'hui ne réécrit pas. */
-  const band = el("metric-band");
-  const buy = data.buy_below;
-  const sell = data.sell_above;
-
-  if (buy !== null && buy !== undefined) {
-    band.textContent = `≤ ${formatPrice(buy, data.currency)}`;
-    band.className = data.price <= buy ? "positive" : "";
-    band.title = data.price <= buy
-      ? "Le cours est dans la zone d'achat du modèle."
-      : `Il faudrait ${formatPercent((buy / data.price - 1) * 100, 0)} depuis le cours actuel.`;
-    if (sell !== null && sell !== undefined) {
-      band.title += ` Seuil de surévaluation : ${formatPrice(sell, data.currency)}.`;
-    }
-  } else if (data.buy_below_reason === "pilier_absent") {
-    /* Deux cas très différents se cachaient derrière « hors d'atteinte ».
-       Ici, aucun pilier ne dépend du cours : la valorisation manque, faute de
-       fondamentaux. Ce n'est pas un jugement du modèle, c'est une donnée
-       absente — et le dire évite de lire un verdict là où il n'y en a pas. */
-    band.textContent = "non calculable";
-    band.className = "";
-    band.title =
-      "Le pilier Modigliani-Miller est indisponible : sans fondamentaux, "
-      + "aucun pilier ne dépend du cours du jour, donc aucun prix ne peut être "
-      + "calculé. Le verdict repose sur l'alpha et le momentum seuls.";
+  if (vd.excess_return != null) {
+    upside.textContent = formatPercent(vd.excess_return * 100, 1);
+    upside.className = vd.excess_return > 0 ? "positive" : "negative";
   } else {
-    band.textContent = "hors d'atteinte";
-    band.className = "";
-    band.title =
-      "Le pilier Modigliani-Miller pèse 30 % et sature à ±2 : il ne peut "
-      + "apporter que 0,60 au score, pour un seuil à 0,50. Les deux autres "
-      + "piliers s'y opposent assez pour qu'aucun cours ne fasse basculer le "
-      + "verdict — la valorisation n'est pas ce qui retient le modèle.";
+    upside.textContent = "—";
+    upside.className = "";
   }
+
+  /* Plus de juste valeur ni de zone d'achat, et c'est délibéré.
+
+     Le seul pilier qui estimait un niveau de prix était la valorisation. Il
+     repose désormais sur le revenu résiduel, ancré sur la valeur comptable —
+     laquelle exclut les incorporels : R&D, marques, certifications et réseaux
+     de distribution sont passés en charges, pas capitalisés. Ils manquent donc
+     à la base de capital de précisément les sociétés qui se traitent à des
+     multiples élevés.
+
+     L'algorithme de production a mesuré la conséquence sur le CAC 40 —
+     Schneider cours 236,05 cible 51,42, Safran 313,30 / 54,61, L'Oréal
+     443,80 / 102,14 — et a cessé d'émettre un prix cible que ce modèle ne
+     peut pas soutenir. Un prix cible fabriqué est pire que pas de prix cible.
+
+     L'alpha et le momentum ne fixent pas de niveau non plus : ils mesurent des
+     RENDEMENTS, invariants au cours du jour. */
+  const band = el("metric-band");
+  band.textContent = "sans objet";
+  band.className = "";
+  band.title =
+    "Le modèle de valorisation est ancré sur la valeur comptable, qui exclut "
+    + "les incorporels : il ne peut pas soutenir un niveau de prix. "
+    + "L'algorithme de production a cessé d'en émettre pour la même raison. "
+    + "Le verdict repose sur l'alpha et le momentum.";
 
   el("metric-mcap").textContent = formatAmount(data.market_cap, data.currency);
   el("metric-confidence").textContent =
@@ -198,7 +193,7 @@ function detailRows(pillar, currency) {
         }
       }
     }
-  } else if (pillar.key === "capital_structure") {
+  } else if (pillar.key === "valuation") {
     rows.push(["Divergence", formatPercent(d.divergence_pct)]);
     rows.push(["Seuil de déclenchement", `±${formatNumber(d.threshold_pct, 0)}${NBSP}%`]);
     rows.push(["Capitaux propres théoriques", formatAmount(d.fair_equity_value, currency)]);
@@ -292,7 +287,7 @@ function renderPillars(data) {
       .map(([label, value]) => `<tr><th>${label}</th><td>${value}</td></tr>`)
       .join("");
 
-    const sensitivity = pillar.key === "capital_structure"
+    const sensitivity = pillar.key === "valuation"
       ? renderSensitivity(
           pillar.details?.sensitivity_grid, data.price, data.currency,
           pillar.details?.discount_rate, pillar.details?.growth_rate,
@@ -468,14 +463,14 @@ async function loadEngineConfig() {
     const cfg = await response.json();
     dom.methodWeights.textContent =
       `Pondération du score composite — alpha ${Math.round(cfg.weights.alpha * 100)}${NBSP}%, `
-      + `structure du capital ${Math.round(cfg.weights.capital_structure * 100)}${NBSP}%, `
+      + `valorisation ${Math.round((cfg.weights.valuation ?? 0) * 100)}${NBSP}% (informatif), `
       + `momentum ${Math.round(cfg.weights.momentum * 100)}${NBSP}%. `
       + `Verdict au-delà de ±${formatNumber(cfg.verdict_threshold, 2)}, `
       + `«${NBSP}fortement${NBSP}» au-delà de ±${formatNumber(cfg.verdict_strong_threshold, 2)}. `
       + `Régression sur ${cfg.lookback_months} mois · momentum `
-      + `${cfg.momentum_months}-${cfg.momentum_skip} · seuil Modigliani-Miller `
-      + `±${formatNumber(cfg.leverage_gap_threshold_pct, 0)}${NBSP}% · taux sans risque `
-      + `${formatNumber(cfg.risk_free_rate_annual * 100, 1)}${NBSP}% · prime de risque actions `
+      + `${cfg.momentum_months}-${cfg.momentum_skip} · calibration `
+      + `${cfg.calibration_file ?? "n/d"} · taux sans risque mesuré sur le facteur RF `
+      + `(repli ${formatNumber(cfg.risk_free_rate_annual * 100, 1)}${NBSP}%) · prime de risque actions `
       + `${formatNumber(cfg.equity_risk_premium * 100, 1)}${NBSP}%.`;
   } catch (err) {
     /* Le volet méthode reste lisible sans ces chiffres. */

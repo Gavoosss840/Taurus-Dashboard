@@ -156,10 +156,65 @@ Portage vérifié contre l'algorithme de production sur dix titres : AAPL
 Les écarts résiduels viennent du bêta, estimé par secteur côté algo et sur le
 seul titre côté dashboard.
 
+### 2.5 Coût du capital : cinq facteurs tarifés, pas un
+
+La prime forfaitaire de 5 % et le facteur unique ont été remplacés en décembre
+2026, côté algo puis ici :
+
+```
+r = taux sans risque
+  + bêta de marché × prime de marché de la RÉGION
+  + Σ (charge sur SMB, HML, RMW, CMA) × prime longue du facteur
+```
+
+Le défaut corrigé est un **biais de variable omise** au sens littéral : si les
+rendements sont engendrés par cinq facteurs et que le risque n'est tarifé que
+sur l'un d'eux, les primes omises biaisent le coût du capital — et ce biais
+passe dans chaque valeur intrinsèque, donc dans chaque prix cible.
+
+Les primes sont lues sur **tout l'historique** du fichier de Kenneth French, et
+non sur la fenêtre de régression : une prime estimée sur trois ans et demi est
+du bruit, et HML a été largement négatif sur 2016-2026 — une moyenne de fenêtre
+aurait donc ABAISSÉ le coût du capital des titres « value », artefact
+d'échantillon présenté comme une prime de risque.
+
+Elles sont **rétrécies entre régions** par leur propre variance d'estimation,
+w = τ²/(τ² + σ²), le même mécanisme que le rétrécissement de Blume des bêtas.
+Mesuré sur les cinq régions du dashboard :
+
+| Région | Mkt-RF | SMB | HML | RMW | CMA | t de la moyenne brute (Mkt) |
+|---|---|---|---|---|---|---|
+| Amérique du Nord | 6,79 % | 1,44 % | 4,13 % | 2,89 % | 2,67 % | 3,71 |
+| Europe | 6,20 % | 0,28 % | 4,70 % | 3,40 % | 2,20 % | 2,19 |
+| Japon | 4,82 % | 0,51 % | 5,18 % | 1,34 % | 2,21 % | **0,72** |
+| Asie-Pac. hors Japon | 6,65 % | −0,60 % | 6,45 % | 3,37 % | 2,66 % | 2,31 |
+| Émergents | 6,77 % | 1,03 % | 7,00 % | 2,73 % | 2,61 % | 2,37 |
+
+Le Japon est le cas qui justifie le dispositif : sa prime brute est à t = 0,72.
+Utilisée telle quelle, elle actualiserait les actions japonaises à peine
+au-dessus du taux sans risque et ferait paraître tout le marché bon marché. Le
+t-statistique de la moyenne brute reste exposé pour que la faiblesse de
+l'estimation demeure lisible après rétrécissement.
+
+Le taux est **borné à [3 %, 30 %]**, et le fait qu'il l'ait été est rapporté :
+en dehors, le prix cible est un artefact du taux plutôt qu'un énoncé sur
+l'entreprise. Borné plutôt que rejeté, pour que le titre garde un prix.
+
+Effet mesuré : MSFT ressort à 9,39 % avec un supplément de −2,12 % (charge HML
+négative, donc un titre de croissance paie moins cher son capital), JPM à
+19,92 % avec +3,98 %.
+
+**Écart assumé** : l'algo mutualise les charges factorielles par SECTEUR,
+parce qu'une régression sur 42 mois donne à un titre cinq charges chacune trop
+bruitée pour tarifer du risque. Le dashboard n'a qu'un titre et utilise donc
+les charges de ce titre, bornées à ±3 comme chez lui. C'est signalé dans les
+avertissements de l'analyse.
+
 ### 2.5 Écart assumé : le bêta d'actif
 
-L'algo estime le bêta d'actif par SECTEUR, en mutualisant les observations de
-toutes les sociétés du secteur puis en dé-leviérisant par le D/E médian. Le
+Même logique pour le bêta de marché. L'algo l'estime par SECTEUR, en
+mutualisant les observations de toutes les sociétés du secteur puis en
+dé-leviérisant par le D/E médian. Le
 dashboard ne voit qu'un titre : il dé-leviérise le bêta Fama-French de ce titre
 par son propre D/E. Le résultat est plus bruité et porte l'histoire de levier
 de cette société — quelques dizaines de points de base sur le coût du capital,
@@ -554,6 +609,38 @@ Retrouver un niveau de prix exigerait soit de capitaliser les incorporels dans
 la base de capital, soit d'ancrer le prix cible sur autre chose que la valeur
 intrinsèque.
 
+
+## 7bis. Une clé de cache ne décide pas de ce que le dashboard sait
+
+Quand un correctif change la forme des données stockées, la clé de cache est
+versionnée pour qu'une entrée périmée ne soit pas resservie. Mais si la
+récupération échoue ensuite — quota Yahoo épuisé, EDGAR indisponible —
+l'utilisateur perd un pilier que l'ancienne entrée aurait servi : c'est alors le
+bump de clé, et non le marché, qui décide.
+
+Les fondamentaux et les cours retombent donc sur la version antérieure du cache
+**après** l'échec de la récupération, jamais avant. Le repli est signalé dans
+les avertissements de l'analyse, et l'entrée n'est pas réécrite sous la clé
+courante — cela figerait une forme obsolète.
+
+## 7ter. Vérification croisée de la capitalisation
+
+Trois erreurs se ressemblent de l'extérieur et se détectent par la même
+mesure : une devise de cotation mal étiquetée, un certificat de dépôt dont le
+ratio n'est pas 1, et un nombre d'actions portant sur une autre ligne. Toutes
+déplacent le rapport entre la capitalisation publiée et le produit
+actions × cours.
+
+Au-delà d'un facteur trois, l'écart est signalé. On ne corrige pas : on ne sait
+pas laquelle des deux sources a tort. Mesuré en direct sur Toyota — facteur
+11,1, un ADR valant dix actions ordinaires — tandis qu'Apple et Compass Group
+passent sans alerte.
+
+Cas qui n'en est pas un, pour mémoire : Yahoo sert `CPG.L` en dollars, cours et
+capitalisation compris (36,50 USD et 62,15 Md USD, soit environ 49 Md£), là où
+les autres lignes londoniennes sortent en pence. Les deux chiffres sont
+cohérents entre eux et le dashboard lit la devise à la même source que le
+cours : il n'y a rien à corriger.
 
 ## 8. Diagnostic des sources
 

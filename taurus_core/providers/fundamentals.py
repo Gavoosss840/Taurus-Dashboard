@@ -1175,5 +1175,33 @@ def get_fundamentals(
             cache.save(cache_key, result, cfg)
             return result
 
+    # ── Repli sur une version antérieure du cache ──────────────────────── #
+    # Une clé de cache ne doit pas décider de ce que le dashboard sait. La clé
+    # est passée en v3 parce que la forme stockée a changé ; si la récupération
+    # échoue maintenant — quota Yahoo épuisé, EDGAR indisponible — l'ancienne
+    # entrée vaut mieux que rien. Elle n'est PAS réécrite sous la clé courante :
+    # cela figerait une forme obsolète.
+    stale, used = cache.load_superseded(
+        tuple(f"fundamentals_{v}_{ticker}" for v in ("v2", "v1")), cfg,
+    )
+    if stale is not None:
+        logger.warning(
+            "Aucune source de fondamentaux n'a répondu pour %s : repli sur "
+            "l'entrée de cache %s, antérieure au dernier correctif.",
+            ticker, used,
+        )
+        note = (
+            "Fondamentaux servis par une entrée de cache ANTÉRIEURE au dernier "
+            "correctif : aucune source n'a répondu à l'instant. Les champs "
+            "ajoutés depuis sont absents, et le taux d'imposition peut venir de "
+            "l'ancienne règle. Relancez avec « rafraîchir » plus tard."
+        )
+        try:
+            if note not in stale.warnings:
+                stale.warnings.append(note)
+        except Exception:
+            pass
+        return stale
+
     logger.warning("Aucun fondamental trouvé pour %s.", ticker)
     return None

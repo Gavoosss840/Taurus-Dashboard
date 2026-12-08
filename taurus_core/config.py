@@ -36,12 +36,12 @@ class ValuationConfig:
     # ------------------------------------------------------------------ #
     #  Modèle factoriel Fama-French 5 facteurs                            #
     # ------------------------------------------------------------------ #
-    # 48 mois et non 60 : aligné sur `TaurusConfig.lookback_months` de l'algo,
-    # qui l'a réduit en novembre 2026. Une fenêtre de 60 mois exige un
-    # historique complet et écarte les titres plus jeunes ; 48 mois reste
-    # au-dessus du minimum de 36 observations du modèle.
-    lookback_months: int = 48          # fenêtre de régression roulante
-    min_obs: int = 36                  # seuil « confortable » d'observations
+    # 42 mois, aligné sur `TaurusConfig.lookback_months` de l'algo, qui l'a
+    # ramenée de 60 à 48 en novembre 2026 puis à 42 en décembre. Une fenêtre
+    # longue exige un historique complet et écarte les titres plus jeunes ;
+    # l'algo a re-mesuré le compromis avec `min_obs` à 75 % de la fenêtre.
+    lookback_months: int = 42          # fenêtre de régression roulante
+    min_obs: int = 31                  # seuil « confortable » d'observations
     hard_min_obs: int = 24             # en dessous : régression refusée
     alpha_tstat_threshold: float = 2.0 # repli si le t critique est indisponible
 

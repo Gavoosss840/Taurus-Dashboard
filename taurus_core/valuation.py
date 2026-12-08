@@ -41,6 +41,8 @@ import pandas as pd
 
 from .alpha import AlphaResult, compute_alpha
 from .capital_structure import CreditResult, credit_screen
+from .cost_of_capital import extra_premium as factor_premium
+from .cost_of_capital import long_run_premia, market_premium
 from .residual_income import IntrinsicValue, intrinsic_value, load_calibration
 from .config import DEFAULT_CONFIG, ValuationConfig
 from .momentum import MomentumResult, compute_momentum
@@ -613,6 +615,9 @@ def _valuation_pillar(
     alpha_result: Optional[AlphaResult],
     risk_free: float,
     calibration: dict,
+    erp: float,
+    extra: float,
+    premium_detail: Dict[str, float],
     cfg: ValuationConfig,
 ) -> tuple[float, float, Optional[IntrinsicValue], Optional[CreditResult], List[str]]:
     """Valeur intrinsèque et solidité du bilan, dans la devise des comptes.
@@ -664,6 +669,42 @@ def _valuation_pillar(
                 "n'a pas pu être estimée."
             )
             return float("nan"), float("nan"), None, None, notes
+
+    # ── Vérification croisée : capitalisation contre actions × cours ───── #
+    # Trois erreurs se ressemblent de l'extérieur et se détectent par la même
+    # mesure : une devise mal étiquetée (un cours en pence lu comme des
+    # livres), un certificat de dépôt dont le ratio n'est pas 1 (un ADR Toyota
+    # représente dix actions ordinaires), et un nombre d'actions portant sur
+    # une autre ligne de cotation. Toutes déplacent le rapport entre la
+    # capitalisation publiée et le produit actions × cours.
+    #
+    # On ne corrige pas : on ne sait pas laquelle des deux sources a tort. On
+    # le dit, parce qu'un écart d'un facteur dix sur la capitalisation déplace
+    # la divergence de valorisation d'autant.
+    _shares = accounting.shares_outstanding
+    if (math.isfinite(market_cap) and market_cap > 0
+            and math.isfinite(_shares) and _shares > 0 and math.isfinite(price)):
+        _price_in_cap_currency = price
+        if quote_currency != market_cap_currency:
+            _rate = fx_provider.latest_rate(quote_currency, market_cap_currency, cfg)
+            _price_in_cap_currency = (
+                price * _rate if _rate is not None else float("nan")
+            )
+        if math.isfinite(_price_in_cap_currency) and _price_in_cap_currency > 0:
+            _ratio = (_shares * _price_in_cap_currency) / market_cap
+            if _ratio > 3.0 or _ratio < 1.0 / 3.0:
+                notes.append(
+                    f"Capitalisation publiée ({_format_amount(market_cap)} "
+                    f"{market_cap_currency}) et produit actions × cours "
+                    f"({_format_amount(_shares * _price_in_cap_currency)} "
+                    f"{market_cap_currency}) diffèrent d'un facteur "
+                    f"{max(_ratio, 1.0 / _ratio):.1f}. Causes usuelles : un "
+                    "certificat de dépôt représentant plusieurs actions "
+                    "ordinaires, une devise de cotation mal étiquetée, ou un "
+                    "nombre d'actions portant sur une autre ligne. La "
+                    "valorisation utilise la capitalisation publiée ; elle est "
+                    "à lire avec prudence."
+                )
 
     # Capitalisation telle qu'elle sera AFFICHÉE, dans la devise de cotation :
     # la montrer en euros sous un symbole dollar induirait en erreur.
@@ -728,7 +769,8 @@ def _valuation_pillar(
     beta_asset = credit.unlevered_beta if credit is not None else float("nan")
     value = intrinsic_value(
         accounting, market_cap, beta_asset, risk_free, calibration,
-        implied_shares, cfg,
+        implied_shares, cfg, erp=erp, extra_premium=extra,
+        premium_detail=premium_detail,
     )
     notes.extend(value.notes)
 
@@ -970,6 +1012,30 @@ def analyze(ticker: str, cfg: ValuationConfig = DEFAULT_CONFIG) -> Analysis:
             risk_free = float(rf_series.iloc[-1]) * 12.0
             sources["taux sans risque"] = "facteur RF de Kenneth French"
 
+    # ── Coût du capital à cinq facteurs ────────────────────────────────── #
+    # La prime forfaitaire de 5 % et le facteur unique sont remplacés par la
+    # prime de marché longue de la RÉGION, plus les charges du titre sur les
+    # quatre autres facteurs tarifés. Omettre ces primes est un biais de
+    # variable omise qui passe dans chaque valeur intrinsèque.
+    premia = long_run_premia(cfg)
+    erp = market_premium(guess.region, premia, cfg)
+    loadings = dict(alpha_result.betas) if alpha_result is not None else {}
+    extra, premium_detail = factor_premium(loadings, guess.region, premia)
+    if premia.empty:
+        warnings.append(
+            "Primes longues de facteurs indisponibles : le coût du capital "
+            "retombe sur une prime forfaitaire et un facteur unique."
+        )
+    elif loadings:
+        sources["primes de facteurs"] = "Kenneth French (historique complet)"
+        warnings.append(
+            "Les charges factorielles SMB/HML/RMW/CMA sont celles de CE titre, "
+            "là où l'algorithme les mutualise par secteur : une régression sur "
+            f"{cfg.lookback_months} mois donne cinq charges chacune bruitée. "
+            "Le coût du capital en hérite, à hauteur de quelques dizaines de "
+            "points de base."
+        )
+
     calibration = load_calibration(cfg)
     if not calibration:
         warnings.append(
@@ -985,7 +1051,8 @@ def analyze(ticker: str, cfg: ValuationConfig = DEFAULT_CONFIG) -> Analysis:
     if accounting is not None:
         market_cap, _accounting_cap, intrinsic, credit, value_notes = _valuation_pillar(
             accounting, quote, history, price, quote_currency,
-            monthly_prices, alpha_result, risk_free, calibration, cfg,
+            monthly_prices, alpha_result, risk_free, calibration,
+            erp, extra, premium_detail, cfg,
         )
         warnings.extend(value_notes)
 

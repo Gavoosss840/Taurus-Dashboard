@@ -380,5 +380,26 @@ def get_monthly_prices(
         errors.append(f"{name}: aucune donnée exploitable")
         recorded[name] = "aucune donnée exploitable"
 
+    # ── Repli sur une version antérieure du cache ──────────────────────── #
+    # Même principe que pour les fondamentaux : la clé est passée en v2_d
+    # parce que les cours Yahoo viennent désormais du pas quotidien, mais si
+    # aucune source ne répond, la série antérieure vaut mieux qu'un échec —
+    # avec l'avertissement qui va avec, puisqu'elle peut porter la corruption
+    # de l'ajustement mensuel sur certains titres hors États-Unis.
+    stale, used = cache.load_superseded(
+        (f"prices_v1_{ticker}_{cfg.history_months_needed}",), cfg,
+    )
+    if stale is not None:
+        logger.warning(
+            "Aucune source de cours n'a répondu pour %s (%s) : repli sur "
+            "l'entrée de cache %s, antérieure au passage au pas quotidien.",
+            ticker, " | ".join(errors), used,
+        )
+        recorded["repli"] = (
+            "série antérieure au passage au pas quotidien ; l'ajustement "
+            "mensuel de Yahoo peut y être erroné"
+        )
+        return stale
+
     logger.warning("Aucun cours trouvé pour %s (%s).", ticker, " | ".join(errors))
     return None

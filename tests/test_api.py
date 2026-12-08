@@ -51,8 +51,8 @@ def test_config_exposes_engine_weights():
     weights = payload["weights"]
     assert weights["alpha"] + weights["valuation"] + weights["momentum"] \
         == pytest.approx(1.0)
-    # 48 mois, aligné sur `TaurusConfig.lookback_months` de l'algo.
-    assert payload["lookback_months"] == CFG.lookback_months == 48
+    # 42 mois, aligné sur `TaurusConfig.lookback_months` de l'algo.
+    assert payload["lookback_months"] == CFG.lookback_months == 42
     assert payload["calibration_file"] == CFG.calibration_file
 
 

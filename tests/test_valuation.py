@@ -775,3 +775,35 @@ def test_a_cheaper_price_no_longer_moves_the_verdict(stub_providers):
     stub_providers["quote"] = build_quote(market_cap=1.0e11 / 3.0)
     cheaper = analyze("TEST", CFG)
     assert cheaper.composite_score == pytest.approx(baseline.composite_score)
+
+
+# --------------------------------------------------------------------------- #
+#  Vérification croisée de la capitalisation                                   #
+# --------------------------------------------------------------------------- #
+
+def test_a_depositary_ratio_is_flagged(stub_providers):
+    """Trois erreurs se détectent par la même mesure.
+
+    Une devise mal étiquetée, un certificat de dépôt dont le ratio n'est pas 1,
+    et un nombre d'actions portant sur une autre ligne déplacent tous le
+    rapport entre la capitalisation publiée et le produit actions × cours.
+    Mesuré en direct sur Toyota : facteur 11,1 — un ADR vaut dix actions.
+    """
+    # Dix fois trop d'actions pour la capitalisation publiée.
+    stub_providers["fundamentals"] = build_fundamentals(shares_outstanding=1.0e10)
+    result = analyze("TEST", CFG)
+    assert any("actions × cours" in w for w in result.warnings)
+
+
+def test_a_coherent_pair_is_not_flagged(stub_providers):
+    """La capitalisation de la doublure et son cours sont cohérents."""
+    result = analyze("TEST", CFG)
+    assert not any("actions × cours" in w for w in result.warnings)
+
+
+def test_the_published_market_cap_is_still_the_one_used(stub_providers):
+    """On signale, on ne corrige pas : on ne sait pas laquelle a tort."""
+    published = stub_providers["quote"].market_cap
+    stub_providers["fundamentals"] = build_fundamentals(shares_outstanding=1.0e10)
+    result = analyze("TEST", CFG)
+    assert result.market_cap == pytest.approx(published)

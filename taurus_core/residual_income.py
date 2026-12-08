@@ -80,6 +80,7 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 from .config import DEFAULT_CONFIG, ValuationConfig
+from .cost_of_capital import clip_rate
 
 logger = logging.getLogger(__name__)
 
@@ -176,6 +177,10 @@ class IntrinsicValue:
     capital_base: float = NAN         # B
     metric_value: float = NAN         # R0
     cost_of_capital: float = NAN      # r
+    market_premium: float = NAN       # prime de marché de la région retenue
+    extra_premium: float = NAN        # supplément SMB/HML/RMW/CMA
+    premium_detail: Dict[str, float] = field(default_factory=dict)
+    rate_was_clipped: bool = False
     persistence: float = NAN          # phi
     intrinsic_equity: float = NAN     # V, en devise des comptes
     market_cap: float = NAN           # pour mémoire, même devise
@@ -210,6 +215,9 @@ def intrinsic_value(
     calibration: dict,
     shares_outstanding: float = NAN,
     cfg: ValuationConfig = DEFAULT_CONFIG,
+    erp: Optional[float] = None,
+    extra_premium: float = 0.0,
+    premium_detail: Optional[Dict[str, float]] = None,
 ) -> IntrinsicValue:
     """Valeur intrinsèque des capitaux propres d'un titre.
 
@@ -222,15 +230,28 @@ def intrinsic_value(
     risk_free         : taux sans risque annuel, mesuré sur le facteur RF
     calibration       : archive chargée par `load_calibration`
     shares_outstanding: pour ramener la valeur à un prix par action
+    erp               : prime de marché de la RÉGION ; à défaut, la prime
+                        forfaitaire de la configuration
+    extra_premium     : somme des charges du titre sur SMB/HML/RMW/CMA
+                        multipliées par leurs primes longues. Sans lui, le
+                        taux d'actualisation est un MEDAF à facteur unique :
+                        si les rendements sont engendrés par cinq facteurs et
+                        que le risque n'est tarifé que sur l'un d'eux, les
+                        primes omises biaisent le coût du capital, et ce biais
+                        passe dans chaque valeur intrinsèque.
 
     Une société que le modèle ne peut pas valoriser obtient NaN et une RAISON,
     jamais un nombre plausible mis à la place.
     """
-    erp = cfg.equity_risk_premium
+    erp = cfg.equity_risk_premium if erp is None else float(erp)
     sector = str(getattr(fundamentals, "sector", "Unknown") or "Unknown")
     scfg = sector_calibration(sector, calibration)
     quarter = str((calibration or {}).get("quarter") or "")
-    out = IntrinsicValue(calibration_quarter=quarter, market_cap=market_cap)
+    out = IntrinsicValue(
+        calibration_quarter=quarter, market_cap=market_cap,
+        market_premium=erp, extra_premium=float(extra_premium),
+        premium_detail=dict(premium_detail or {}),
+    )
 
     metric = scfg.get("metric")
     if not metric:
@@ -272,7 +293,7 @@ def intrinsic_value(
         # Coût du capital NON endetté : le flux d'exploitation est avant
         # service de la dette, donc l'actualiser au coût des fonds propres
         # compterait le levier deux fois.
-        rate = risk_free + beta * erp
+        rate = risk_free + beta * erp + extra_premium
     else:
         base = getattr(fundamentals, "equity_common_avg", NAN)
         if not math.isfinite(base):
@@ -290,9 +311,17 @@ def intrinsic_value(
         # dans son coût des fonds propres par son propre D/E.
         ratio = min(max(debt / base, 0.0), 10.0) if base > 0 else 0.0
         beta_equity = beta * (1.0 + (1.0 - tax) * ratio)
-        rate = risk_free + min(max(beta_equity, 0.20), 3.00) * erp
+        rate = risk_free + min(max(beta_equity, 0.20), 3.00) * erp + extra_premium
 
     out.capital_base = float(base)
+    # Borné plutôt que rejeté : hors des bornes, le prix cible est un artefact
+    # du taux et non un énoncé sur l'entreprise. Le titre garde donc un prix,
+    # et le fait que le taux ait été borné est rapporté.
+    bounded = clip_rate(rate)
+    out.rate_was_clipped = bool(
+        math.isfinite(rate) and abs(bounded - rate) > 1e-12
+    )
+    rate = bounded
     out.cost_of_capital = float(rate)
 
     if not (isinstance(r0, float) and math.isfinite(r0)):

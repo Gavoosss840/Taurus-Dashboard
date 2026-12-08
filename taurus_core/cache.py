@@ -66,6 +66,33 @@ def save(key: str, value: Any, cfg: ValuationConfig = DEFAULT_CONFIG) -> None:
         logger.debug("Écriture du cache impossible pour %s : %s", key, exc)
 
 
+def load_superseded(
+    keys: tuple[str, ...],
+    cfg: ValuationConfig = DEFAULT_CONFIG,
+) -> tuple[Optional[Any], str]:
+    """Première entrée encore lisible parmi des clés de versions ANTÉRIEURES.
+
+    Une clé de cache ne doit pas décider de ce que le dashboard sait. Quand un
+    correctif change la forme des données stockées, la clé est versionnée pour
+    qu'une entrée périmée ne soit pas resservie — mais si la récupération
+    échoue ensuite (quota Yahoo épuisé, EDGAR indisponible), l'utilisateur perd
+    un pilier que l'ancienne entrée aurait servi. C'est le bump de clé, et non
+    le marché, qui déciderait alors.
+
+    L'ancienne entrée est donc un REPLI, jamais un choix par défaut : elle
+    n'est lue qu'après l'échec de la récupération, elle est signalée
+    bruyamment, et elle n'est pas réécrite sous la nouvelle clé — ce qui
+    figerait une forme obsolète.
+
+    Renvoie (valeur, clé retenue), ou (None, "").
+    """
+    for key in keys:
+        value = load(key, cfg)
+        if value is not None:
+            return value, key
+    return None, ""
+
+
 def memoize(key: str, producer: Callable[[], T], cfg: ValuationConfig = DEFAULT_CONFIG) -> T:
     """Renvoie la valeur en cache, sinon appelle `producer` et la met en cache.
 

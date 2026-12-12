@@ -10,7 +10,8 @@ from backend.schemas import analysis_to_dict, safe_float
 from taurus_core import valuation
 from taurus_core.config import DEFAULT_CONFIG as CFG
 
-from test_valuation import build_factors, build_fundamentals, build_prices, build_quote
+from test_valuation import (build_factors, build_fair_value, build_fundamentals,
+                            build_prices, build_quote)
 
 client = TestClient(app, raise_server_exceptions=False)
 
@@ -35,6 +36,12 @@ def stub_engine(monkeypatch):
     monkeypatch.setattr(
         valuation.quotes_provider, "get_quote",
         lambda ticker, cfg=None: build_quote(prices.last_price * 1.0e9),
+    )
+    # Sans cette doublure, l'analyse importe `taurus.fair_value`, qui
+    # télécharge le panel entier de son univers au premier appel.
+    monkeypatch.setattr(
+        valuation.fair_value_bridge, "estimate",
+        lambda ticker, **kw: build_fair_value(prices.last_price),
     )
 
 

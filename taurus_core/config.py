@@ -126,6 +126,28 @@ class ValuationConfig:
     # ------------------------------------------------------------------ #
     #  Cache disque                                                       #
     # ------------------------------------------------------------------ #
+    # Chemin du dépôt Trading-strategy-Taurus, pour importer
+    # `taurus.fair_value`. Vide = la passerelle cherche un dossier voisin, puis
+    # un paquet `taurus` déjà installé.
+    taurus_path: str = field(default_factory=lambda: os.environ.get("TAURUS_PATH", ""))
+
+    # Taux de rendement exigé. Donné, il cesse d'être une estimation et devient
+    # une décision : son erreur sort du calcul et la fourchette de juste valeur
+    # tombe de ±15-30 % à ±3-8 %. Omis (None), le taux est estimé depuis le
+    # bêta du titre et la prime de marché de long terme de sa région.
+    #
+    # Le défaut est None, donc le mode ESTIMÉ : il répond à « combien ça
+    # vaut », et sa fourchette large est la vérité sur cette question. Au taux
+    # suggéré (10,79 % aux États-Unis) tout ressort surévalué de 17 à 55 %, ce
+    # qui ne se lit pas comme un verdict mais comme un classement — et un
+    # tableau de bord mono-titre n'a pas de classement.
+    required_return: float | None = field(
+        default_factory=lambda: (
+            float(os.environ["TAURUS_REQUIRED_RETURN"])
+            if os.environ.get("TAURUS_REQUIRED_RETURN") else None
+        )
+    )
+
     cache_dir: str = field(default_factory=lambda: os.environ.get("TAURUS_CACHE_DIR", ".cache"))
     cache_ttl_hours: float = field(default_factory=lambda: _env_float("TAURUS_CACHE_TTL_HOURS", 12.0))
 

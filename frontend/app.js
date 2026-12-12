@@ -114,47 +114,76 @@ function renderVerdict(data) {
   el("gauge-needle").style.left = `${((clamped + 2) / 4) * 100}%`;
 
   el("metric-price").textContent = formatPrice(data.price, data.currency);
-  /* À la place de la juste valeur : le rendement sur capital contre son coût.
-     C'est ce que le pilier de valorisation mesure réellement. */
+
   const valuation = (data.pillars || []).find((p) => p.key === "valuation");
   const vd = (valuation && valuation.details) || {};
-  el("metric-fair").textContent = vd.metric_value != null && vd.cost_of_capital != null
-    ? `${formatPercent(vd.metric_value * 100, 1)} vs ${formatPercent(vd.cost_of_capital * 100, 1)}`
-    : "—";
+
+  /* Jamais un nombre nu. Un prix sans sa fourchette se lit comme une mesure,
+     et un flux de trésorerie actualisé n'en est pas une : en mode estimé la
+     demi-largeur vaut 15 à 30 %, parce qu'un point de taux déplace la valeur
+     de 15 à 20 % et qu'un point EST l'erreur d'estimation ordinaire. */
+  const fair = el("metric-fair");
+  if (data.fair_value !== null && data.fair_value !== undefined) {
+    const centre = formatPrice(data.fair_value, data.currency);
+    if (data.fair_value_low != null && data.fair_value_high != null) {
+      fair.textContent = centre;
+      fair.title =
+        `Fourchette ${formatPrice(data.fair_value_low, data.currency)} – `
+        + `${formatPrice(data.fair_value_high, data.currency)}`
+        + (data.fair_value_band_pct != null
+            ? ` (±${formatNumber(data.fair_value_band_pct, 1)}${NBSP}%)` : "");
+      const sub = document.createElement("span");
+      sub.className = "metric-range";
+      sub.textContent =
+        `${formatPrice(data.fair_value_low, data.currency)} – `
+        + `${formatPrice(data.fair_value_high, data.currency)}`;
+      fair.appendChild(document.createElement("br"));
+      fair.appendChild(sub);
+    } else {
+      fair.textContent = centre;
+      fair.title = "";
+    }
+  } else {
+    fair.textContent = vd.likely_quota ? "quota épuisé" : "non valorisée";
+    fair.title = (valuation && valuation.explanation) || "";
+  }
 
   const upside = el("metric-upside");
-  if (vd.excess_return != null) {
-    upside.textContent = formatPercent(vd.excess_return * 100, 1);
-    upside.className = vd.excess_return > 0 ? "positive" : "negative";
+  if (data.upside_pct !== null && data.upside_pct !== undefined) {
+    upside.textContent = formatPercent(data.upside_pct, 1);
+    upside.className = data.upside_pct > 0 ? "positive" : "negative";
+    upside.title =
+      "Écart entre le cours et le centre de la fourchette. Mesuré sur le "
+      + "S&P 500, la juste valeur médiane de ce modèle ressort à 0,58× le "
+      + "prix : le niveau absolu n'est pas tranché, seul le classement entre "
+      + "titres est robuste. Lisez donc cet écart comme un rang, pas comme un "
+      + "verdict.";
   } else {
     upside.textContent = "—";
     upside.className = "";
   }
 
-  /* Plus de juste valeur ni de zone d'achat, et c'est délibéré.
-
-     Le seul pilier qui estimait un niveau de prix était la valorisation. Il
-     repose désormais sur le revenu résiduel, ancré sur la valeur comptable —
-     laquelle exclut les incorporels : R&D, marques, certifications et réseaux
-     de distribution sont passés en charges, pas capitalisés. Ils manquent donc
-     à la base de capital de précisément les sociétés qui se traitent à des
-     multiples élevés.
-
-     L'algorithme de production a mesuré la conséquence sur le CAC 40 —
-     Schneider cours 236,05 cible 51,42, Safran 313,30 / 54,61, L'Oréal
-     443,80 / 102,14 — et a cessé d'émettre un prix cible que ce modèle ne
-     peut pas soutenir. Un prix cible fabriqué est pire que pas de prix cible.
-
-     L'alpha et le momentum ne fixent pas de niveau non plus : ils mesurent des
-     RENDEMENTS, invariants au cours du jour. */
+  /* Le taux s'affiche À CÔTÉ du prix, jamais en réglage caché : « surévaluée
+     de 40 % » veut dire « surévaluée de 40 % SI ce taux est le bon », et deux
+     points de moins changent complètement la réponse. */
   const band = el("metric-band");
-  band.textContent = "sans objet";
-  band.className = "";
-  band.title =
-    "Le modèle de valorisation est ancré sur la valeur comptable, qui exclut "
-    + "les incorporels : il ne peut pas soutenir un niveau de prix. "
-    + "L'algorithme de production a cessé d'en émettre pour la même raison. "
-    + "Le verdict repose sur l'alpha et le momentum.";
+  if (data.required_return_used != null) {
+    band.textContent = formatPercent(data.required_return_used * 100, 2);
+    band.className = "";
+    band.title = data.valuation_mode === "required"
+      ? "Taux de rendement exigé, que VOUS avez fixé. Le taux étant une "
+        + "décision et non une estimation, son erreur sort du calcul : il ne "
+        + "reste que l'incertitude sur la croissance, d'où une fourchette de "
+        + "3 à 8 %."
+      : "Coût du capital estimé, déduit du bêta du titre et de la prime de "
+        + "marché de long terme de sa région. Il porte son erreur "
+        + "d'estimation, d'où une fourchette de 15 à 30 %. Fixer vous-même un "
+        + "taux exigé (TAURUS_REQUIRED_RETURN) la resserre à 3-8 %.";
+  } else {
+    band.textContent = "—";
+    band.className = "";
+    band.title = (valuation && valuation.explanation) || "";
+  }
 
   el("metric-mcap").textContent = formatAmount(data.market_cap, data.currency);
   el("metric-confidence").textContent =
@@ -194,30 +223,40 @@ function detailRows(pillar, currency) {
       }
     }
   } else if (pillar.key === "valuation") {
-    rows.push(["Divergence", formatPercent(d.divergence_pct)]);
-    rows.push(["Seuil de déclenchement", `±${formatNumber(d.threshold_pct, 0)}${NBSP}%`]);
-    rows.push(["Capitaux propres théoriques", formatAmount(d.fair_equity_value, currency)]);
-    rows.push(["Capitalisation boursière", formatAmount(d.market_cap, currency)]);
-    rows.push(["Résultat d'exploitation net d'impôt", formatAmount(d.nopat, currency)]);
-    rows.push(["Valeur de la firme non endettée", formatAmount(d.unlevered_value, currency)]);
-    rows.push(["Taux d'actualisation r_U", pct(d.discount_rate)]);
-    rows.push(["Croissance retenue (10 ans)", pct(d.growth_start)]);
-    rows.push(["Croissance terminale", pct(d.growth_rate)]);
-    rows.push([
-      "Croissance implicite du cours",
-      d.implied_growth === null || d.implied_growth === undefined
-        ? "hors bornes" : pct(d.implied_growth),
-    ]);
-    rows.push(["Bêta dé-leviérisé", formatNumber(d.unlevered_beta, 2)]);
-    rows.push(["Bouclier fiscal de la dette", formatAmount(d.pv_tax_shield, currency)]);
-    rows.push(["Coûts de détresse financière", formatAmount(d.pv_distress, currency)]);
-    rows.push(["Coûts d'agence", formatAmount(d.pv_agency, currency)]);
-    rows.push(["Dette nette", formatAmount(d.net_debt, currency)]);
+    /* Les quatre limites du modèle s'affichent ici, pas en note de bas de
+       page : elles décident de la lecture du chiffre. */
+    rows.push(["Mode", d.mode === "required"
+      ? "taux exigé (votre décision)" : "coût du capital estimé"]);
+    rows.push(["Juste valeur", formatAmount(d.fair_value, d.currency || currency)]);
+    rows.push(["Fourchette", d.low == null || d.high == null ? "—"
+      : `${formatAmount(d.low, d.currency || currency)} – `
+        + `${formatAmount(d.high, d.currency || currency)}`]);
+    rows.push(["Demi-largeur", d.band_pct == null ? "—"
+      : `±${formatNumber(d.band_pct, 1)}${NBSP}%`]);
+    rows.push(["Écart au cours", formatPercent(d.upside_pct, 1)]);
+    rows.push(["Coût moyen du capital (WACC)", pct(d.wacc, 2)]);
+    rows.push(["Coût des fonds propres", pct(d.cost_of_equity, 2)]);
+    rows.push(["Croissance retenue", d.growth == null ? "—"
+      : `${pct(d.growth)}${d.growth_source ? ` (${d.growth_source})` : ""}`]);
+    rows.push(["Croissance implicite du cours", d.implied_growth == null
+      ? "hors bornes" : pct(d.implied_growth)]);
+    rows.push(["Écart de croissance", d.growth_gap_pts == null ? "—"
+      : `${formatNumber(d.growth_gap_pts, 1)} pts`]);
+    /* Limite 1 : la valeur terminale fait la majorité de la réponse. */
+    rows.push(["Part venant de la perpétuité", d.terminal_share == null ? "—"
+      : `${pct(d.terminal_share, 0)} du prix`]);
+    /* Limite 4 : la chaîne complète du bêta, mutualisé puis réendetté. */
+    rows.push(["Origine du bêta", d.beta_source || "—"]);
+    rows.push(["Univers de référence", d.universe || "—"]);
+    if (d.residual_income_divergence_pct != null) {
+      rows.push(["Seconde lecture (revenu résiduel)",
+        `${formatPercent(d.residual_income_divergence_pct, 1)} `
+        + `(${d.residual_income_metric || "—"})`]);
+    }
     rows.push(["Probabilité de défaut à 1 an", pct(d.prob_default, 2)]);
-    rows.push(["Spread de crédit estimé", pct(d.credit_spread, 2)]);
-    rows.push(["Levier dette / capitaux propres", formatNumber(d.leverage_ratio, 2)]);
     rows.push(["Couverture des intérêts",
-      d.interest_coverage === null ? "non applicable" : `${formatNumber(d.interest_coverage, 1)}×`]);
+      d.interest_coverage === null || d.interest_coverage === undefined
+        ? "non applicable" : `${formatNumber(d.interest_coverage, 1)}×`]);
   } else if (pillar.key === "momentum") {
     rows.push(["Rendement cumulé 12-1", formatPercent(d.raw * 100)]);
     rows.push(["Volatilité annualisée", pct(d.volatility, 0)]);
@@ -287,7 +326,7 @@ function renderPillars(data) {
       .map(([label, value]) => `<tr><th>${label}</th><td>${value}</td></tr>`)
       .join("");
 
-    const sensitivity = pillar.key === "valuation"
+    const sensitivity = false
       ? renderSensitivity(
           pillar.details?.sensitivity_grid, data.price, data.currency,
           pillar.details?.discount_rate, pillar.details?.growth_rate,

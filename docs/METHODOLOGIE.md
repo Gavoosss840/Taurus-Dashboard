@@ -36,189 +36,128 @@ piliers disponibles, et l'indice de fiabilité affiché baisse en conséquence.
 
 ---
 
-## 2. Modigliani-Miller retiré, le revenu résiduel à sa place
+## 2. Valorisation : `taurus.fair_value`, importé et non recopié
 
-### 2.1 Pourquoi MM ne pouvait pas valoriser
+### 2.1 Pourquoi importer
 
-L'algorithme de production calculait la valeur de la firme non endettée depuis
-la capitalisation :
+Le modèle de valorisation de l'algorithme a changé **trois fois en cinq
+semaines** : valeur actuelle ajustée (APV), puis revenu résiduel (Ohlson /
+Penman), puis flux de trésorerie actualisés. Chaque copie a dû être reportée
+ici, et entre deux reports le tableau de bord affichait un modèle que
+l'algorithme avait déjà abandonné.
 
-```
-V_U = capitalisation + dette nette − VA(bouclier fiscal)
-V_L = V_U + VA(bouclier fiscal) − VA(détresse) − VA(agence)
-```
+L'amont a donc écrit `taurus.fair_value`, un composant **discrétionnaire**
+destiné à ce tableau de bord : rien dans Taurus ne l'importe, aucune quantité
+d'ordre ne le lit, et l'appeler n'écrit aucun fichier que la stratégie relira.
+Voir `docs/FAIR_VALUE.md` du dépôt Trading-strategy-Taurus.
 
-Le bouclier fiscal s'annule entre les deux lignes et la capitalisation
-disparaît, laissant
+Le tableau de bord l'**appelle** plutôt que de le copier : une seule
+implémentation, celle qui est mesurée en amont, et plus de décalage. Le prix de
+ce choix est une **dépendance optionnelle** : sans le dépôt voisin ou la
+variable `TAURUS_PATH`, le pilier indique ce qui manque et comment le fournir —
+il ne fabrique pas de prix de son côté.
 
-```
-divergence = −(VA détresse + VA agence) / capitalisation
-```
+La passerelle (`taurus_core/fair_value_bridge.py`) cherche dans l'ordre
+`TAURUS_PATH`, un dossier voisin `Trading-strategy-Taurus`, puis un paquet
+`taurus` déjà installé.
 
-vérifié sur le code à 1,4·10⁻¹⁴. Les deux termes survivants sont positifs par
-construction : **l'écart est toujours ≤ 0**. Sur le S&P 500, « sous-évaluée »
-n'est jamais sortie — 0 fois sur 482 — et l'écart va de −0,00 % à −1,32 %.
-Retirer complètement l'écran de la sélection déplace le Sharpe de 0,00 sur les
-quatre univers de l'algo.
+### 2.2 Deux modes, et la différence est tout le sujet
 
-Le dashboard avait contourné le problème en estimant V_U depuis les
-fondamentaux, par valeur actuelle ajustée. Cette estimation fonctionnait, mais
-elle reposait sur une perpétuité à deux étages dont la croissance de départ est
-l'hypothèse la plus structurante, et une perpétuité de NOPAT n'a rien à dire
-d'une banque, d'une foncière, ni d'une société à capitaux propres négatifs.
+| | taux exigé donné | taux estimé (défaut) |
+|---|---|---|
+| Nature du taux | **votre décision** | estimation par titre |
+| Erreur du taux | sort du calcul | reste dedans |
+| Demi-largeur | **±3 à 8 %** | **±15 à 30 %** |
+| Question posée | « est-ce que ça passe mon seuil ? » | « combien ça vaut ? » |
 
-### 2.2 Ce que MM garde : un écran de crédit
+Le défaut est le mode **estimé**, et sa fourchette large est la vérité sur la
+question « combien ça vaut » : un point de taux déplace la valeur de 15 à
+20 %, et un point *est* l'erreur d'estimation ordinaire — la prime de risque
+américaine porte un écart-type de 1,94 point sur 63 ans de données.
 
-Non pas « cette entreprise est mal valorisée » — il prend le cours en entrée —
-mais « ce bilan est fragile », à partir de trois lectures indépendantes :
+Pour passer en mode « taux exigé » : `TAURUS_REQUIRED_RETURN=0.09`. Le taux
+suggéré par l'amont est le taux sans risque plus la prime de marché de long
+terme de la région, soit **10,79 % pour les États-Unis** — mais à ce taux
+**tout ressort surévalué**, de −17 % à −55 % sur AAPL, MSFT, KO, JNJ, XOM, PG
+et NVDA. C'est mécanique : plus le taux exigé est haut, plus tout paraît cher.
 
-1. la couverture des intérêts (EBIT / charge d'intérêts, seuil 1,5×) ;
-2. une perte d'exploitation chez une société endettée ;
-3. la probabilité de défaut de Merton (loi de Student, ν = 5, seuil 20 %).
+### 2.3 Les quatre limites, affichées et non masquées
 
-Les deux premières ne s'appliquent pas aux prêteurs : la charge d'intérêts
-d'une banque est le coût de sa matière première. Mesuré en direct : JPM 0,76×,
-BAC 0,51×, GS 0,33×, WFC 0,77× — le test condamnerait le secteur entier.
-Assureurs et foncières portent un levier structurellement élevé pour des
-raisons du même ordre ; ces secteurs sont screenés sur la seule probabilité de
-défaut.
+1. **La valeur terminale fait 55 à 70 % de la réponse** (mesuré 43 % sur
+   AAPL). Le prix est donc majoritairement une hypothèse sur la perpétuité, pas
+   une mesure des dix prochaines années. `terminal_share` est affiché dans le
+   détail du pilier.
+2. **La croissance est plafonnée** à `min(15 %, ROIC)` : on ne croît pas
+   au-delà de ce que rapporte le capital qui le finance. Quand le plafond mord,
+   le module émet une note et la fourchette devient asymétrique.
+3. **Les expositions SMB/HML/RMW/CMA sont omises** pour un titre isolé :
+   estimer quatre bêtas sur 42 mois d'une seule action est du bruit, et le
+   poolage sectoriel de la stratégie n'est pas disponible dans ce contexte. Une
+   note le signale à chaque appel en mode estimé.
+4. **Le bêta vient du secteur, réendetté sur la dette propre**, puis rétréci
+   par Blume. Une régression sur 40 mois d'un seul titre est du bruit : mesuré
+   sur le S&P 500, KO sortait à 0,12 (t = 0,60, R² = 0,01) et XOM à **−0,48**.
+   `beta_source` trace la chaîne entière.
 
-### 2.3 Le revenu résiduel (Ohlson / Penman)
+### 2.4 Ce pilier ne rend pas de verdict
 
-```
-V = B + B × (R0 − r) × q / (1 − q),      q = φ / (1 + r)
-```
+Mesurée sur le S&P 500, la juste valeur médiane du modèle ressort autour de
+**0,58× le prix**. Soit le marché est cher sous ces hypothèses, soit le modèle
+rate encore quelque chose — probablement l'immatériel passé en charges. **Ce
+n'est pas tranché.**
 
-B la base de capital, R0 le rendement courant, r son coût, φ la persistance
-mesurée de l'excédent par secteur. Comme φ < 1 < 1 + r, la série converge en
-forme fermée : **aucun horizon à choisir**, et un seul paramètre non mesuré.
+La partie robuste est le **classement** entre titres : quand le taux bouge d'un
+point, seuls 4 à 7 % des verdicts relatifs changent. Un tableau de bord
+mono-titre n'a pas de classement, il ne peut donc pas transformer ce niveau en
+verdict. Le pilier garde un score nul et son poids de 30 % est reporté sur
+l'alpha et le momentum ; le verdict d'ensemble repose sur ces deux-là.
 
-La base de capital est assignée par les données, pas par un manuel, sur la
-persistance mesurée par secteur :
+Le taux est affiché **à côté** du prix, jamais en réglage caché : « surévaluée
+de 40 % » veut dire « surévaluée de 40 % *si* ce taux est le bon ».
 
-- **ROIC** = EBIT × (1 − taux effectif) / capital investi (D + E − C),
-  actualisé au coût du capital non endetté. Insensible aux rachats d'actions —
-  un rachat sur trésorerie déplace E de −X et C de −X. Mesuré côté algo : le
-  rendement de Home Depot passe de 122 % sur capitaux propres à 20,8 % sur
-  capital investi, celui de Boeing de 164 % à 11,8 %, et McDonald's, Lowe's et
-  Starbucks, à capitaux propres négatifs et donc sans ROE, reviennent à
-  19-25 %. La dispersion transversale tombe de 57,8 points à 19,7 : deux tiers
-  de l'écart du ROE était du bruit de structure financière.
-- **ROE** = résultat attribuable aux actionnaires ordinaires / capitaux propres
-  communs moyens, actualisé au coût des fonds propres avec levier. Conservé là
-  où les données le disent, les prêteurs inclus — le capital investi n'est pas
-  défini pour une banque.
-- **Les services publics n'obtiennent ni l'un ni l'autre** : φ = −0,21 avec
-  R² = 0,065 sur le ROE, R² = 0,147 sur le ROIC. Un rendement régulé est fixé
-  par le régulateur, donc les écarts transversaux ne persistent pas.
+### 2.5 Ce que le modèle refuse de valoriser
 
-La calibration est produite par l'algo (`taurus/valuation.py --mode calibrate`)
-et **lue** par le dashboard : elle exige un panel de plusieurs centaines de
-sociétés, qu'une analyse mono-titre n'a pas. La procédure est figée, les
-nombres sont réestimés par trimestre et archivés avec leur date.
+- **Les banques** : `ok: false, reason: "no EBIT"`. Un établissement financier
+  n'a pas de résultat d'exploitation au sens industriel, et un flux de
+  trésorerie disponible à la firme n'a pas de sens pour lui. Comme les
+  foncières, il relève de l'actif net réévalué.
+- **Valeur négative** : quand la dette nette dépasse la valeur actualisée de
+  l'entreprise, le module renvoie le motif plutôt qu'un prix négatif.
+- **« no growth estimate »** : ce motif n'est presque jamais une propriété de
+  la société, c'est le symptôme du **quota de cotation épuisé**. Mesuré ici :
+  le même titre a été valorisé puis refusé pour ce motif à trois appels
+  d'intervalle, le temps que le quota tombe. Le tableau de bord le nomme comme
+  tel et conseille de lancer `--mode orders` côté algorithme d'abord, ce qui
+  remplit le cache des fondamentaux que le tableau de bord relit ensuite.
+- **Les régions sans équivalent** : l'algorithme n'a d'univers que pour
+  l'Amérique du Nord, l'Europe et le Japon. Un titre d'Asie-Pacifique ou d'un
+  marché émergent reçoit le taux sans risque et la prime de marché
+  **américains** — 6,8 % contre 4,8 % au Japon — et un avertissement le dit.
 
-Les secteurs de la calibration viennent de yfinance, ceux du dashboard du code
-SIC en nomenclature GICS. Sans la table de correspondance de
-`residual_income.calibration_key`, **aucun** titre du dashboard ne serait
-valorisé ; un test vérifie que les onze secteurs GICS y trouvent leur
-équivalent.
+### 2.6 Modigliani-Miller : écran de crédit seulement
 
-### 2.4 Ce pilier ne rend pas de verdict, et c'est mesuré
+Sa valeur non endettée était déduite du cours, si bien que son écart se
+réduisait à −(détresse + agence)/capitalisation, donc toujours négatif : sur le
+S&P 500, « sous-évaluée » n'est jamais sortie, 0 fois sur 482. Il subsiste
+comme **écran de crédit** — couverture des intérêts, perte d'exploitation chez
+une société endettée, probabilité de défaut de Merton — les deux premières
+lectures ne s'appliquant pas aux prêteurs, dont la charge d'intérêts est le
+coût de la matière première.
 
-La base de capital comptable **exclut les incorporels** : R&D, marques,
-certifications et réseaux de distribution sont passés en charges, pas
-capitalisés. Ils manquent donc au capital de précisément les sociétés qui se
-traitent à des multiples élevés, et tout modèle ancré sur le livre les déclare
-massivement surévaluées.
+Le revenu résiduel calculé dans le tableau de bord est conservé comme **seconde
+lecture** : il part d'une base de capital et non de flux, et son désaccord avec
+le flux actualisé est en soi une information. Il n'entre pas dans le verdict.
 
-Ce n'est pas un défaut de réglage. Avec la persistance mesurée (φ de 0,51 à
-0,965) et 15 % de rendement sur le capital, le modèle plafonne vers 1,06 à
-1,56 fois la base de capital, et n'atteint 2,4 fois qu'à φ = 0,965 avec 25 % de
-rendement. Le marché paie 1,87 fois les fonds propres en médiane sur le CAC 40,
-et 8,63 fois pour Safran, 7,57 pour Hermès, 7,02 pour L'Oréal, 5,64 pour
-Schneider. Justifier ne serait-ce que la médiane à 15 % de rendement exigerait
-φ = 1,004 — au-delà de 1 la série diverge, donc ce n'est atteignable à aucune
-valeur de paramètre.
+### 2.7 Le premier appel est lent
 
-La preuve est dans l'asymétrie : sur dix positions du CAC 40 de l'algo, les
-cinq VENTES obtiennent un prix cible sous le cours — ce qu'une vente veut — et
-les cinq ACHATS sont supprimés comme étant du mauvais côté. Un modèle à biais
-de niveau systématique ne produit des cibles valides que d'un côté.
+Le module construit un pool sectoriel de bêtas — prix et fondamentaux de
+l'univers entier — au premier appel ; les suivants sont gratuits. La première
+analyse d'une session télécharge donc le panel du S&P 500.
 
-L'algo s'en sert donc par **classement**, qui est stable, pour sélectionner des
-titres — jamais pour fixer un niveau de prix. Un dashboard mono-titre n'a pas
-de classement : le pilier est donc affiché pour ce qu'il mesure réellement — le
-rendement sur capital contre son coût — **avec un score nul et son poids de
-30 % reporté sur l'alpha et le momentum**.
-
-Portage vérifié contre l'algorithme de production sur dix titres : AAPL
-−90,1 % contre −90,3 %, JPM −54,3 % contre −55,0 %, XOM −58,0 % contre −58,8 %.
-Les écarts résiduels viennent du bêta, estimé par secteur côté algo et sur le
-seul titre côté dashboard.
-
-### 2.5 Coût du capital : cinq facteurs tarifés, pas un
-
-La prime forfaitaire de 5 % et le facteur unique ont été remplacés en décembre
-2026, côté algo puis ici :
-
-```
-r = taux sans risque
-  + bêta de marché × prime de marché de la RÉGION
-  + Σ (charge sur SMB, HML, RMW, CMA) × prime longue du facteur
-```
-
-Le défaut corrigé est un **biais de variable omise** au sens littéral : si les
-rendements sont engendrés par cinq facteurs et que le risque n'est tarifé que
-sur l'un d'eux, les primes omises biaisent le coût du capital — et ce biais
-passe dans chaque valeur intrinsèque, donc dans chaque prix cible.
-
-Les primes sont lues sur **tout l'historique** du fichier de Kenneth French, et
-non sur la fenêtre de régression : une prime estimée sur trois ans et demi est
-du bruit, et HML a été largement négatif sur 2016-2026 — une moyenne de fenêtre
-aurait donc ABAISSÉ le coût du capital des titres « value », artefact
-d'échantillon présenté comme une prime de risque.
-
-Elles sont **rétrécies entre régions** par leur propre variance d'estimation,
-w = τ²/(τ² + σ²), le même mécanisme que le rétrécissement de Blume des bêtas.
-Mesuré sur les cinq régions du dashboard :
-
-| Région | Mkt-RF | SMB | HML | RMW | CMA | t de la moyenne brute (Mkt) |
-|---|---|---|---|---|---|---|
-| Amérique du Nord | 6,79 % | 1,44 % | 4,13 % | 2,89 % | 2,67 % | 3,71 |
-| Europe | 6,20 % | 0,28 % | 4,70 % | 3,40 % | 2,20 % | 2,19 |
-| Japon | 4,82 % | 0,51 % | 5,18 % | 1,34 % | 2,21 % | **0,72** |
-| Asie-Pac. hors Japon | 6,65 % | −0,60 % | 6,45 % | 3,37 % | 2,66 % | 2,31 |
-| Émergents | 6,77 % | 1,03 % | 7,00 % | 2,73 % | 2,61 % | 2,37 |
-
-Le Japon est le cas qui justifie le dispositif : sa prime brute est à t = 0,72.
-Utilisée telle quelle, elle actualiserait les actions japonaises à peine
-au-dessus du taux sans risque et ferait paraître tout le marché bon marché. Le
-t-statistique de la moyenne brute reste exposé pour que la faiblesse de
-l'estimation demeure lisible après rétrécissement.
-
-Le taux est **borné à [3 %, 30 %]**, et le fait qu'il l'ait été est rapporté :
-en dehors, le prix cible est un artefact du taux plutôt qu'un énoncé sur
-l'entreprise. Borné plutôt que rejeté, pour que le titre garde un prix.
-
-Effet mesuré : MSFT ressort à 9,39 % avec un supplément de −2,12 % (charge HML
-négative, donc un titre de croissance paie moins cher son capital), JPM à
-19,92 % avec +3,98 %.
-
-**Écart assumé** : l'algo mutualise les charges factorielles par SECTEUR,
-parce qu'une régression sur 42 mois donne à un titre cinq charges chacune trop
-bruitée pour tarifer du risque. Le dashboard n'a qu'un titre et utilise donc
-les charges de ce titre, bornées à ±3 comme chez lui. C'est signalé dans les
-avertissements de l'analyse.
-
-### 2.5 Écart assumé : le bêta d'actif
-
-Même logique pour le bêta de marché. L'algo l'estime par SECTEUR, en
-mutualisant les observations de toutes les sociétés du secteur puis en
-dé-leviérisant par le D/E médian. Le
-dashboard ne voit qu'un titre : il dé-leviérise le bêta Fama-French de ce titre
-par son propre D/E. Le résultat est plus bruité et porte l'histoire de levier
-de cette société — quelques dizaines de points de base sur le coût du capital,
-donc quelques pourcents sur la valeur. C'est inhérent à une analyse mono-titre.
+Conséquence pratique : si vous rééquilibrez, lancez `--mode orders` **avant**
+d'ouvrir le tableau de bord. Vous et lui puisez dans le même quota de
+cotation ; dans cet ordre, la feuille d'ordres sort d'abord et remplit le cache
+que le tableau de bord relit ensuite sans rien retélécharger.
 
 
 ## 3. Paramètres exogènes et sensibilité
@@ -575,39 +514,22 @@ indice n'étant pas un prix de marché.
 
 ---
 
-## 7. Ni juste valeur ni zone d'achat
+## 7. Une juste valeur, mais pas de zone d'achat
 
-Le dashboard n'en affiche plus, et c'est délibéré.
+Il y a désormais un prix, et avec sa fourchette : `taurus.fair_value` le
+produit depuis l'EBIT et non depuis la valeur comptable, ce qui lève la limite
+qui privait le tableau de bord de tout niveau de prix.
 
-Le seul pilier qui estimait un niveau de prix était la valorisation. Depuis le
-passage au revenu résiduel, son niveau est dominé par l'absence des
-incorporels dans la base de capital comptable (§ 2.4). L'algorithme de
-production a mesuré la conséquence sur le CAC 40 à 1 M€ de NAV :
+Il n'y a toujours **pas de zone d'achat**, et c'est délibéré. Elle traduisait
+le seuil du *verdict* en cours ; or le pilier de valorisation ne rend pas de
+verdict (§ 2.4), et l'alpha comme le momentum mesurent des RENDEMENTS,
+invariants au cours du jour. Nommer le bas de la fourchette « zone d'achat » en
+ferait un déclencheur que le modèle ne soutient pas. Le champ
+`buy_below_reason` vaut `fourchette_affichee`.
 
-| Titre | Cours d'entrée | Prix cible | Écart |
-|---|---|---|---|
-| Schneider | 236,05 | 51,42 | −78 % |
-| Safran | 313,30 | 54,61 | −83 % |
-| L'Oréal | 443,80 | 102,14 | −77 % |
-
-Un take-profit d'achat sous son propre stop fermerait la position à perte à la
-seconde où il s'exécute. L'algo a donc cessé d'émettre un prix cible que ce
-modèle ne peut pas soutenir, et affiche la raison à la place — une colonne
-« Sans prix cible » dans sa feuille d'ordres. Le dashboard suit : **un prix
-cible fabriqué est pire que pas de prix cible**.
-
-L'alpha et le momentum ne fixent pas de niveau non plus : ils mesurent des
-RENDEMENTS sur quarante-huit et douze mois, invariants au cours du jour. Il
-n'existe donc aucun cours auquel le verdict basculerait, et prétendre le
-contraire reviendrait à inventer une zone d'achat. Le champ
-`buy_below_reason` vaut désormais toujours `modele_sans_niveau`.
-
-Ce qui s'affiche à la place : le **rendement sur capital contre son coût**, et
-l'excédent entre les deux. C'est ce que le pilier mesure réellement.
-
-Retrouver un niveau de prix exigerait soit de capitaliser les incorporels dans
-la base de capital, soit d'ancrer le prix cible sur autre chose que la valeur
-intrinsèque.
+Ce qui s'affiche sur la carte : le cours, la **juste valeur avec sa
+fourchette**, l'écart au juste prix, et le **taux qui a produit ce prix** —
+quatre chiffres dont aucun ne se lit sans les trois autres.
 
 
 ## 7bis. Une clé de cache ne décide pas de ce que le dashboard sait

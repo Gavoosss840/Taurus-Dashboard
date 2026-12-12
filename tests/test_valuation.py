@@ -103,6 +103,41 @@ def build_fundamentals(**overrides) -> Fundamentals:
     return data
 
 
+def build_fair_value(price: float, **overrides) -> dict:
+    """Réponse typique de `taurus.fair_value`, en mode estimé.
+
+    Les ordres de grandeur sont ceux mesurés en direct sur AAPL : juste valeur
+    113,60 dans une fourchette 96,32-135,42, soit ±17,2 %, un WACC de 12,38 %
+    et 43 % du prix venant de la perpétuité.
+    """
+    fair = price * 0.62
+    data = {
+        "ticker": "TEST",
+        "ok": True,
+        "reason": "",
+        "mode": "estimated",
+        "currency": "USD",
+        "fair_value": fair,
+        "low": fair * 0.85,
+        "high": fair * 1.19,
+        "band_pct": 17.2,
+        "price": price,
+        "upside_pct": (fair / price - 1.0) * 100.0,
+        "wacc": 0.1238,
+        "cost_of_equity": 0.1251,
+        "growth": 0.1106,
+        "growth_source": "trend",
+        "terminal_share": 0.4255,
+        "implied_growth": 0.1680,
+        "growth_gap_pts": 5.74,
+        "beta_source": "sector pool, re-levered, Blume",
+        "universe": "sp500",
+        "notes": ["SMB/HML/RMW/CMA omitted: no sector pool for a single ticker"],
+    }
+    data.update(overrides)
+    return data
+
+
 def build_quote(market_cap: float = 1.0e11, **overrides) -> Quote:
     data = {
         "market_cap": market_cap,
@@ -129,6 +164,10 @@ def stub_providers(monkeypatch):
         "fundamentals": build_fundamentals(),
         # Capitalisation cohérente avec la doublure de cours et d'actions.
         "quote": build_quote(prices.last_price * 1.0e9),
+        # Réponse de `taurus.fair_value`. Sans doublure, l'analyse importerait
+        # le module de l'algorithme, qui télécharge le panel entier de son
+        # univers au premier appel : une suite de tests ne doit pas faire ça.
+        "fair_value": build_fair_value(prices.last_price),
     }
     monkeypatch.setattr(
         valuation.prices_provider, "get_monthly_prices",
@@ -145,6 +184,10 @@ def stub_providers(monkeypatch):
     monkeypatch.setattr(
         valuation.quotes_provider, "get_quote",
         lambda ticker, cfg=CFG: state["quote"],
+    )
+    monkeypatch.setattr(
+        valuation.fair_value_bridge, "estimate",
+        lambda ticker, **kw: state["fair_value"],
     )
     return state
 
@@ -267,8 +310,9 @@ def test_analyze_is_undervalued_when_cheap(stub_providers):
     result = analyze("TEST", CFG)
 
     assert result.verdict == VERDICT_UNDERVALUED
-    # Aucun potentiel implicite : le modèle ne fixe pas de niveau de prix.
-    assert math.isnan(result.upside_pct)
+    # Il y a désormais un écart au juste prix, puisque `taurus.fair_value`
+    # produit un prix depuis l'EBIT — mais il ne pèse pas sur le verdict.
+    assert math.isfinite(result.upside_pct)
 
 
 def test_the_valuation_pillar_never_scores(stub_providers):
@@ -286,8 +330,10 @@ def test_the_valuation_pillar_never_scores(stub_providers):
     assert pillar.score == 0.0
     assert pillar.available is False
     assert pillar.details.get("scores_verdict") is False
-    # Mais il reste informatif : le rendement mesuré est exposé.
-    assert pillar.details.get("metric_value") is not None
+    # Mais il reste informatif : le prix ET sa fourchette sont exposés.
+    assert pillar.details.get("fair_value") is not None
+    assert pillar.details.get("low") is not None
+    assert pillar.details.get("high") is not None
 
 
 def test_analyze_is_overvalued_when_the_measured_pillars_say_so(stub_providers):
@@ -482,13 +528,15 @@ def test_valuation_converts_accounts_to_the_market_cap_currency(stub_providers):
     finally:
         fx_module.latest_rate = original
 
+    # La seconde lecture (revenu résiduel, calculée dans le tableau de bord)
+    # rapproche comptes et capitalisation : c'est elle qui doit bouger quand
+    # la devise des comptes change.
     base_pillar = next(p for p in baseline.pillars if p.key == "valuation")
     conv_pillar = next(p for p in converted.pillars if p.key == "valuation")
-    assert base_pillar.details.get("divergence_pct") is not None
-    assert conv_pillar.details.get("divergence_pct") is not None
-    assert conv_pillar.details["divergence_pct"] != pytest.approx(
-        base_pillar.details["divergence_pct"]
-    )
+    base_div = base_pillar.details.get("residual_income_divergence_pct")
+    conv_div = conv_pillar.details.get("residual_income_divergence_pct")
+    assert base_div is not None and conv_div is not None
+    assert conv_div != pytest.approx(base_div)
 
 
 def test_missing_exchange_rate_neutralises_the_valuation(stub_providers):
@@ -508,7 +556,7 @@ def test_missing_exchange_rate_neutralises_the_valuation(stub_providers):
         fx_module.latest_rate = original
 
     pillar = next(p for p in result.pillars if p.key == "valuation")
-    assert pillar.details.get("divergence_pct") is None
+    assert pillar.details.get("residual_income_divergence_pct") is None
     assert any("change" in w.lower() for w in result.warnings)
 
 
@@ -738,29 +786,85 @@ def test_a_transient_failure_points_at_the_diagnostic(stub_providers, monkeypatc
 #  Aucun prix cible : le modèle ne peut pas en soutenir un                     #
 # --------------------------------------------------------------------------- #
 
-def test_no_target_price_is_emitted(stub_providers):
-    """Le modèle est ancré sur la valeur comptable, qui exclut les incorporels.
+def test_a_fair_value_is_emitted_with_its_band(stub_providers):
+    """Jamais un nombre nu.
 
-    L'algorithme de production l'a mesuré sur le CAC 40 — Schneider cours
-    236,05 cible 51,42, Safran 313,30 / 54,61, L'Oréal 443,80 / 102,14 — et a
-    cessé d'émettre un prix cible. Un prix cible fabriqué est pire que pas de
-    prix cible : un take-profit d'achat sous son propre stop fermerait la
-    position à perte à la seconde où il s'exécute.
+    Un prix sans sa fourchette se lit comme une mesure, et un flux de
+    trésorerie actualisé n'en est pas une : en mode estimé la demi-largeur vaut
+    15 à 30 %, parce qu'un point de taux déplace la valeur de 15 à 20 % et
+    qu'un point EST l'erreur d'estimation ordinaire.
+    """
+    result = analyze("TEST", CFG)
+    assert math.isfinite(result.fair_value)
+    assert math.isfinite(result.fair_value_low)
+    assert math.isfinite(result.fair_value_high)
+    assert result.fair_value_low < result.fair_value < result.fair_value_high
+    assert math.isfinite(result.fair_value_band_pct)
+
+
+def test_the_rate_that_produced_the_price_is_exposed(stub_providers):
+    """« Surévaluée de 40 % » veut dire « si ce taux est le bon »."""
+    result = analyze("TEST", CFG)
+    assert math.isfinite(result.required_return_used)
+    assert result.valuation_mode in ("estimated", "required")
+
+
+def test_no_buy_zone_is_emitted(stub_providers):
+    """Un prix existe, mais le traduire en seuil en ferait un verdict.
+
+    Mesuré en amont sur le S&P 500, la juste valeur médiane de ce modèle
+    ressort à 0,58× le prix : le niveau absolu n'est pas tranché, seul le
+    classement entre titres est robuste. Nommer le bas de la fourchette « zone
+    d'achat » en ferait un déclencheur que le modèle ne soutient pas.
     """
     result = analyze("TEST", CFG)
     assert math.isnan(result.buy_below)
     assert math.isnan(result.sell_above)
+    assert result.buy_below_reason == "fourchette_affichee"
+
+
+def test_a_quota_failure_is_named_as_such(stub_providers):
+    """« no growth estimate » est le symptôme du quota, pas une propriété.
+
+    Mesuré : le même titre a été valorisé puis refusé pour ce motif à trois
+    appels d'intervalle, le temps que le quota du fournisseur tombe.
+    """
+    stub_providers["fair_value"] = {
+        "ticker": "TEST", "ok": False, "mode": "estimated",
+        "reason": "no growth estimate: the panel carries neither a multi-year "
+                  "trend nor a usable year-on-year change",
+    }
+    result = analyze("TEST", CFG)
+    pillar = next(p for p in result.pillars if p.key == "valuation")
+    assert pillar.details.get("likely_quota") is True
+    assert "quota" in pillar.explanation.lower()
     assert math.isnan(result.fair_value)
-    assert math.isnan(result.upside_pct)
-    assert result.buy_below_reason == "modele_sans_niveau"
 
 
-def test_the_reason_is_the_same_whatever_the_fundamentals(stub_providers):
-    """Ce n'est pas une donnée manquante, c'est une limite du modèle."""
-    for fundamentals in (None, build_fundamentals(ebit=4.0e10),
-                         build_fundamentals(ebit=-2.0e9)):
-        stub_providers["fundamentals"] = fundamentals
-        assert analyze("TEST", CFG).buy_below_reason == "modele_sans_niveau"
+def test_a_bank_is_refused_with_the_reason_the_model_gives(stub_providers):
+    """Un établissement financier n'a pas d'EBIT au sens industriel."""
+    stub_providers["fair_value"] = {
+        "ticker": "TEST", "ok": False, "mode": "estimated", "reason": "no EBIT",
+    }
+    result = analyze("TEST", CFG)
+    pillar = next(p for p in result.pillars if p.key == "valuation")
+    assert "établissement financier" in pillar.explanation
+    assert math.isnan(result.fair_value)
+
+
+def test_the_module_being_absent_is_said_with_its_remedy(stub_providers):
+    """Pas de repli silencieux sur un modèle que l'algorithme a abandonné."""
+    stub_providers["fair_value"] = None
+    result = analyze("TEST", CFG)
+    pillar = next(p for p in result.pillars if p.key == "valuation")
+    assert "TAURUS_PATH" in pillar.explanation
+    assert any("TAURUS_PATH" in w for w in result.warnings)
+
+
+def test_the_models_own_notes_reach_the_warnings(stub_providers):
+    """La troisième limite : SMB/HML/RMW/CMA omis pour un titre isolé."""
+    result = analyze("TEST", CFG)
+    assert any("SMB/HML/RMW/CMA" in w for w in result.warnings)
 
 
 def test_a_cheaper_price_no_longer_moves_the_verdict(stub_providers):

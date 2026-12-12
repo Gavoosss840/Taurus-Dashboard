@@ -81,17 +81,22 @@
         qu'un écart entre les deux marchés.
       </li>
       <li>
-        <strong>Valorisation (revenu résiduel)</strong> — l'entreprise vaut sa
-        base de capital, plus la valeur actuelle des rendements qu'elle obtient
-        <em>au-dessus</em> de son coût du capital, cet excédent décroissant vers
-        zéro à une vitesse mesurée par secteur (Ohlson / Penman). La forme est
-        fermée&nbsp;: aucun horizon à choisir, un seul paramètre non mesuré.
+        <strong>Valorisation (flux de trésorerie actualisés)</strong> —
+        fournie par <code>taurus.fair_value</code>, composant discrétionnaire de
+        l'algorithme écrit pour ce tableau de bord&nbsp;: EBIT vers résultat
+        d'exploitation net d'impôt, réinvestissement <em>déduit</em> de la
+        croissance par g&nbsp;=&nbsp;ROIC&nbsp;×&nbsp;réinvestissement, dix ans
+        explicites s'estompant vers une croissance perpétuelle plafonnée au taux
+        sans risque, moins la dette nette. Le module est <em>importé</em>, pas
+        recopié&nbsp;: le modèle a changé trois fois en cinq semaines, et une
+        copie se périme entre deux reports.
         <strong>Ce pilier est informatif et ne pèse pas sur le verdict</strong>
-        &nbsp;: la base de capital comptable exclut les incorporels — R&amp;D,
-        marques, certifications, réseaux de distribution sont passés en charges
-        — donc le modèle déclare surévaluée toute société dont la valeur est
-        incorporelle, et ne peut pas soutenir un niveau de prix. Son poids est
-        reporté sur l'alpha et le momentum.
+        &nbsp;: mesurée sur le S&amp;P 500, la juste valeur médiane ressort à
+        0,58× le prix, et ce niveau absolu n'est pas tranché — seul le
+        classement entre titres est robuste, et un tableau de bord mono-titre
+        n'a pas de classement. Son poids est reporté sur l'alpha et le momentum.
+        Le prix n'est <em>jamais</em> affiché sans sa fourchette, ni sans le
+        taux qui l'a produit.
       </li>
       <li>
         <strong>Momentum 12-1 ajusté de la volatilité</strong> — rendement
@@ -121,11 +126,14 @@
     </p>
     <p class="disclaimer">
       Cet outil est un support d'analyse quantitative, pas un conseil en
-      investissement. Le dashboard ne donne <strong>ni juste valeur ni zone
-      d'achat</strong>&nbsp;: le modèle de valorisation est ancré sur la valeur
-      comptable et ne peut pas soutenir un niveau de prix. L'algorithme de
-      production a cessé d'en émettre pour la même raison, après l'avoir mesuré
-      sur le CAC 40. Un prix cible fabriqué serait pire que pas de prix cible.
+      investissement. La juste valeur est donnée <strong>avec sa
+      fourchette</strong>&nbsp;: ±15 à 30&nbsp;% quand le taux est estimé, ±3 à
+      8&nbsp;% quand vous le fixez vous-même. Un prix sans sa fourchette se lit
+      comme une mesure, et un flux de trésorerie actualisé n'en est pas une.
+      <strong>Il n'y a pas de zone d'achat</strong>&nbsp;: traduire la
+      fourchette en seuil de déclenchement en ferait un verdict que le modèle
+      ne soutient pas. Les banques et les foncières ne sont pas valorisables
+      par cette méthode et le disent plutôt que de renvoyer un chiffre.
     </p>
   </section>
 
@@ -190,13 +198,13 @@
           <dt>Cours actuel</dt><dd id="metric-price">—</dd>
         </div>
         <div class="metric">
-          <dt>Rendement sur capital / son coût</dt><dd id="metric-fair">—</dd>
+          <dt>Juste valeur (fourchette)</dt><dd id="metric-fair">—</dd>
         </div>
         <div class="metric">
-          <dt>Excédent de rendement</dt><dd id="metric-upside">—</dd>
+          <dt>Écart au juste prix</dt><dd id="metric-upside">—</dd>
         </div>
         <div class="metric">
-          <dt>Prix cible</dt><dd id="metric-band">—</dd>
+          <dt>Taux utilisé</dt><dd id="metric-band">—</dd>
         </div>
         <div class="metric">
           <dt>Capitalisation</dt><dd id="metric-mcap">—</dd>

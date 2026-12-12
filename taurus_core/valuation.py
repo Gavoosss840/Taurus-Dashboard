@@ -43,6 +43,7 @@ from .alpha import AlphaResult, compute_alpha
 from .capital_structure import CreditResult, credit_screen
 from .cost_of_capital import extra_premium as factor_premium
 from .cost_of_capital import long_run_premia, market_premium
+from . import fair_value_bridge
 from .residual_income import IntrinsicValue, intrinsic_value, load_calibration
 from .config import DEFAULT_CONFIG, ValuationConfig
 from .momentum import MomentumResult, compute_momentum
@@ -116,11 +117,11 @@ class Analysis:
     # le pilier Modigliani-Miller sature et les deux autres s'y opposent.
     buy_below: float
     sell_above: float
-    # Pourquoi la zone n'est pas calculable. Depuis le passage au revenu
-    # résiduel, c'est toujours « modele_sans_niveau » : le modèle est ancré sur
-    # la valeur comptable, qui exclut les incorporels, et ne peut donc pas
-    # soutenir un niveau de prix — l'algo a cessé d'en émettre pour la même
-    # raison.
+    # Pourquoi la zone d'achat n'existe pas. Vaut « fourchette_affichee » :
+    # une juste valeur EST produite, avec sa fourchette, mais la traduire en
+    # seuil de déclenchement en ferait un verdict que le modèle ne soutient
+    # pas — son niveau absolu n'est pas tranché (médiane 0,58× le prix sur le
+    # S&P 500), seul le classement entre titres est robuste.
     buy_below_reason: str
 
     pillars: List[Pillar]
@@ -128,6 +129,16 @@ class Analysis:
     data_sources: Dict[str, str]
     computed_at: str
     elapsed_seconds: float
+
+    # Fourchette de juste valeur. Jamais un nombre nu : un prix sans sa
+    # fourchette se lit comme une mesure, et un flux de trésorerie actualisé
+    # n'en est pas une. En mode estimé la demi-largeur vaut 15 à 30 % ; avec un
+    # taux exigé donné, 3 à 8 %.
+    fair_value_low: float = float("nan")
+    fair_value_high: float = float("nan")
+    fair_value_band_pct: float = float("nan")
+    valuation_mode: str = ""           # "estimated" | "required"
+    required_return_used: float = float("nan")
 
     # Objets bruts, exposés pour les tests et un éventuel export
     alpha: Optional[AlphaResult] = None
@@ -264,135 +275,207 @@ def _build_alpha_pillar(result: Optional[AlphaResult], cfg: ValuationConfig) -> 
 
 
 def _build_valuation_pillar(
+    fv: Optional[Dict[str, object]],
     value: Optional[IntrinsicValue],
     credit: Optional[CreditResult],
     cfg: ValuationConfig,
 ) -> Pillar:
-    """Pilier de valorisation : informatif, et volontairement SANS score.
+    """Pilier de valorisation, lu de `taurus.fair_value`.
 
-    Le modèle de revenu résiduel est ancré sur la valeur comptable, et la
-    valeur comptable ignore les incorporels : la R&D, les marques, les
-    certifications et les réseaux de distribution sont passés en charges, pas
-    capitalisés. Ils sont donc absents de la base de capital de précisément les
-    sociétés qui se traitent à des multiples élevés, et tout modèle ancré sur
-    le livre les déclare massivement surévaluées.
+    Ce pilier est **informatif et ne pèse pas sur le verdict**, et ce n'est pas
+    un oubli. Mesuré en amont sur le S&P 500, la juste valeur médiane ressort
+    autour de **0,58× le prix** : soit le marché est cher sous ces hypothèses,
+    soit le modèle rate encore quelque chose — probablement l'immatériel passé
+    en charges. Ce n'est pas tranché. La partie robuste est le **classement**
+    entre titres : quand le taux bouge d'un point, seuls 4 à 7 % des verdicts
+    relatifs changent. Un tableau de bord mono-titre n'a pas de classement, il
+    ne peut donc pas transformer ce niveau en verdict.
 
-    Ce n'est pas un défaut de réglage. L'algorithme de production l'a mesuré et
-    publié comme un RÉSULTAT NÉGATIF : avec la persistance mesurée (φ de 0,51 à
-    0,965) et un rendement de 15 % sur le capital, le modèle plafonne vers
-    1,06 à 1,56 fois la base de capital, et n'atteint 2,4 fois qu'à φ = 0,965
-    avec un rendement de 25 %. Le marché paie 1,87 fois les fonds propres en
-    médiane sur le CAC 40, et 8,63 fois pour Safran, 7,57 pour Hermès, 7,02
-    pour L'Oréal. Justifier ne serait-ce que la médiane à 15 % de rendement
-    exigerait φ = 1,004 — au-delà de 1 la série diverge, donc ce n'est
-    atteignable à aucune valeur de paramètre.
-
-    La preuve est dans l'asymétrie : sur dix positions du CAC 40, les cinq
-    VENTES obtiennent un prix cible sous le cours — ce qu'une vente veut — et
-    les cinq ACHATS sont supprimés comme étant du mauvais côté. Un modèle à
-    biais de niveau systématique ne produit des cibles valides que d'un côté.
-
-    L'algorithme s'en sert donc par CLASSEMENT, qui est stable, pour
-    sélectionner des titres — jamais pour fixer un niveau de prix. Un
-    dashboard mono-titre n'a pas de classement : ce pilier ne peut donc pas
-    rendre de verdict de valorisation ici. Il est affiché pour ce qu'il mesure
-    réellement — le rendement sur capital contre son coût — et son poids est
-    reporté sur l'alpha et le momentum.
-
-    Fabriquer une juste valeur à partir de ce modèle serait pire que de ne pas
-    en donner : c'est la conclusion que l'algo a tirée de sa propre mesure.
+    Ce qu'il affiche en revanche, parce que c'est ce que le modèle sait dire :
+    un prix **avec sa fourchette**, le taux qui l'a produit, la part du prix qui
+    vient de la perpétuité, et la croissance que le cours actuel suppose.
     """
-    name = "Valorisation (revenu résiduel)"
+    name = "Valorisation (flux de trésorerie actualisés)"
+    weight = cfg.w_mm
 
-    if value is None:
+    def _empty(headline: str, explanation: str, details=None) -> Pillar:
         return Pillar(
-            key="valuation", name=name, score=0.0, weight=cfg.w_mm,
-            available=False, headline="n/d", verdict="NEUTRE",
-            explanation=(
-                "Fondamentaux comptables indisponibles : la valeur "
-                "intrinsèque n'a pas pu être estimée."
+            key="valuation", name=name, score=0.0, weight=weight,
+            available=False, headline=headline, verdict="NEUTRE",
+            explanation=explanation, details=details or {"scores_verdict": False},
+        )
+
+    if fv is None:
+        # Le module n'est pas accessible : on le dit, avec le remède, plutôt
+        # que de retomber silencieusement sur un modèle que l'algorithme a
+        # abandonné.
+        return _empty("module absent", fair_value_bridge.unavailable_message(cfg))
+
+    if not fv.get("ok"):
+        reason = str(fv.get("reason") or "non valorisée")
+        # « no growth estimate » n'est presque jamais une propriété de la
+        # société : c'est le symptôme du quota de cotation épuisé. Le module
+        # lit la croissance dans les colonnes de tendance du panel, que le
+        # fournisseur ne renvoie plus une fois le seuil atteint. Mesuré ici :
+        # le MÊME titre a été valorisé puis refusé pour ce motif à trois appels
+        # d'intervalle, le temps que le quota tombe.
+        if "no growth estimate" in reason.lower():
+            return _empty(
+                "quota épuisé",
+                "La croissance n'a pas pu être estimée : le panel ne porte ni "
+                "tendance pluriannuelle ni variation d'un exercice à l'autre. "
+                "C'est presque toujours le quota du fournisseur de données qui "
+                "est épuisé, et non une propriété de la société — le même titre "
+                "se valorise normalement une fois le quota reconstitué. "
+                "Réessayez plus tard, ou lancez d'abord « --mode orders » côté "
+                "algorithme : il remplit le cache des fondamentaux, que ce "
+                "tableau de bord relit ensuite sans rien retélécharger.",
+                {"scores_verdict": False, "reason": reason,
+                 "mode": fv.get("mode"), "likely_quota": True},
+            )
+
+        traduction = {
+            "no EBIT": (
+                "Pas de résultat d'exploitation : un établissement financier "
+                "n'en a pas au sens industriel, et un flux de trésorerie "
+                "disponible à la firme n'a pas de sens pour lui. Les banques "
+                "et les foncières relèvent d'une autre méthode — actif net "
+                "réévalué plutôt que flux actualisés."
             ),
+        }
+        explanation = traduction.get(reason, f"Titre non valorisable : {reason}.")
+        if "net debt" in reason.lower():
+            explanation += (
+                " La dette nette dépasse la valeur actualisée de l'entreprise : "
+                "le module refuse de renvoyer un prix négatif. Cela frappe "
+                "surtout les foncières."
+            )
+        return _empty(
+            "non valorisée",
+            explanation,
+            {"scores_verdict": False, "reason": reason, "mode": fv.get("mode")},
         )
 
-    if not value.eligible:
-        return Pillar(
-            key="valuation", name=name, score=0.0, weight=cfg.w_mm,
-            available=False, headline="non valorisée", verdict="NEUTRE",
-            explanation=value.reason,
-            details={"metric": value.metric, "reason": value.reason,
-                     "calibration": value.calibration_quarter},
+    def _num(key):
+        raw = fv.get(key)
+        try:
+            out = float(raw)                       # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return float("nan")
+        return out if math.isfinite(out) else float("nan")
+
+    fair = _num("fair_value")
+    low, high = _num("low"), _num("high")
+    band = _num("band_pct")
+    rate = _num("wacc")
+    growth = _num("growth")
+    terminal = _num("terminal_share")
+    implied = _num("implied_growth")
+    gap = _num("growth_gap_pts")
+    upside = _num("upside_pct")
+    mode = str(fv.get("mode") or "")
+    currency = str(fv.get("currency") or "")
+
+    # ── La fourchette, jamais le point seul ────────────────────────────── #
+    if math.isfinite(low) and math.isfinite(high):
+        headline = f"{fair:,.2f} ({low:,.2f} – {high:,.2f})".replace(",", " ")
+    else:
+        headline = f"{fair:,.2f}".replace(",", " ")
+
+    if mode == "required":
+        amorce = (
+            f"Au taux de rendement exigé de {rate * 100:.2f} %, que VOUS avez "
+            "fixé, la valeur ressort à "
+        )
+        regime = (
+            " Le taux étant une décision et non une estimation, son erreur sort "
+            "du calcul : il ne reste que l'incertitude sur la croissance, d'où "
+            "une fourchette de 3 à 8 %."
+        )
+    else:
+        amorce = (
+            f"Au coût du capital estimé de {rate * 100:.2f} % — déduit du bêta "
+            "du titre et de la prime de marché de long terme de sa région — la "
+            "valeur ressort à "
+        )
+        regime = (
+            " La fourchette est large, et c'est la vérité sur la question "
+            "« combien ça vaut » : un point de taux déplace la valeur de 15 à "
+            "20 %, et un point EST l'erreur d'estimation ordinaire — la prime "
+            "de risque américaine porte un écart-type de 1,94 point sur 63 ans. "
+            "Fixer vous-même un taux exigé resserre la fourchette à 3-8 %."
         )
 
-    metric_label = "capital investi" if value.metric == "roic" else "capitaux propres communs"
-    multiple_model = (
-        value.intrinsic_equity / value.capital_base
-        if value.capital_base > 0 else float("nan")
-    )
-    multiple_market = (
-        value.market_cap / value.capital_base
-        if value.capital_base > 0 else float("nan")
-    )
+    explanation = amorce + f"{fair:,.2f} {currency}".replace(",", " ")
+    if math.isfinite(band):
+        explanation += f", soit ±{band:.1f} % autour de ce centre."
+    explanation += regime
 
-    explanation = (
-        f"La société dégage {value.metric_value * 100:.1f} % sur son "
-        f"{metric_label}, pour un coût du capital de "
-        f"{value.cost_of_capital * 100:.1f} % : un excédent de "
-        f"{value.excess_return * 100:+.1f} points. Avec la persistance mesurée "
-        f"pour son secteur (φ = {value.persistence:.2f}, calibration "
-        f"{value.calibration_quarter}), cet excédent décroît vers zéro et la "
-        f"valeur intrinsèque ressort à {_format_amount(value.intrinsic_equity)}, "
-        f"soit {multiple_model:.2f} fois sa base de capital."
-    )
-    if math.isfinite(multiple_market):
+    if math.isfinite(growth):
+        source = str(fv.get("growth_source") or "mesurée")
         explanation += (
-            f" Le marché en paie {multiple_market:.2f} fois."
+            f" La croissance retenue est de {growth * 100:.1f} % par an "
+            f"({source}), avec un réinvestissement DÉDUIT d'elle par "
+            "g = ROIC × réinvestissement : une société ne croît pas sans payer "
+            "ce que la croissance coûte."
+        )
+    if math.isfinite(implied) and math.isfinite(gap):
+        sens = "au-delà de" if gap > 0 else "en deçà de"
+        explanation += (
+            f" Le cours actuel suppose {implied * 100:.1f} % de croissance, soit "
+            f"{abs(gap):.1f} points {sens} celle retenue."
+        )
+    if math.isfinite(terminal):
+        explanation += (
+            f" Attention : {terminal * 100:.0f} % de ce prix vient de la valeur "
+            "terminale. Le prix est donc majoritairement une hypothèse sur la "
+            "perpétuité, pas une mesure des dix prochaines années."
         )
     explanation += (
-        " Cet écart ne se lit PAS comme une surévaluation : la base de capital "
-        "comptable exclut les incorporels — R&D, marques, certifications, "
-        "réseaux de distribution sont passés en charges et non capitalisés — "
-        "donc un modèle ancré sur le livre déclare surévaluée toute société "
-        "dont la valeur est incorporelle. Mesuré par l'algorithme de "
-        "production : justifier le multiple médian du CAC 40 exigerait une "
-        "persistance supérieure à 1, valeur à laquelle la série diverge. Ce "
-        "pilier ne rend donc pas de verdict et son poids est reporté sur les "
-        "deux autres ; il mesure la qualité du rendement sur capital, pas le "
-        "prix."
+        " Ce pilier ne rend pas de verdict et son poids est reporté sur l'alpha "
+        "et le momentum : mesurée sur le S&P 500, la juste valeur médiane "
+        "ressort à 0,58× le prix, et ce niveau absolu n'est pas tranché. Le "
+        "classement entre titres est la partie robuste du modèle."
     )
 
-    headline = f"{value.metric_value * 100:.1f} % vs {value.cost_of_capital * 100:.1f} %"
-
     details = {
-        "metric": value.metric,
-        "capital_base": value.capital_base,
-        "metric_value": value.metric_value,
-        "cost_of_capital": value.cost_of_capital,
-        "excess_return": value.excess_return,
-        "persistence": value.persistence,
-        "intrinsic_equity": value.intrinsic_equity,
-        "divergence_pct": value.divergence_pct,
-        "multiple_model": multiple_model,
-        "multiple_market": multiple_market,
-        "calibration": value.calibration_quarter,
         "scores_verdict": False,
+        "mode": mode,
+        "fair_value": fair,
+        "low": low,
+        "high": high,
+        "band_pct": band,
+        "upside_pct": upside,
+        "wacc": rate,
+        "cost_of_equity": _num("cost_of_equity"),
+        "growth": growth,
+        "growth_source": fv.get("growth_source"),
+        "terminal_share": terminal,
+        "implied_growth": implied,
+        "growth_gap_pts": gap,
+        "beta_source": fv.get("beta_source"),
+        "universe": fv.get("universe"),
+        "currency": currency,
     }
     if credit is not None:
         details.update({
             "interest_coverage": credit.interest_coverage,
             "prob_default": credit.prob_default,
-            "leverage_ratio": credit.leverage_ratio,
             "credit_risk": credit.credit_risk,
             "credit_reason": credit.credit_reason,
-            "unlevered_beta": credit.unlevered_beta,
         })
+    # Le revenu résiduel de l'algorithme précédent reste calculé : c'est une
+    # seconde lecture, sur une base de capital et non sur des flux, et leur
+    # désaccord est en soi une information.
+    if value is not None and value.eligible:
+        details["residual_income_divergence_pct"] = value.divergence_pct
+        details["residual_income_metric"] = value.metric
 
     return Pillar(
-        key="valuation", name=name, score=0.0, weight=cfg.w_mm,
-        available=False,          # informatif : il ne pèse pas sur le verdict
-        headline=headline,
-        verdict="NEUTRE",
-        explanation=explanation,
-        details=details,
+        key="valuation", name=name, score=0.0, weight=weight,
+        available=False,            # informatif : il ne pèse pas sur le verdict
+        headline=headline, verdict="NEUTRE",
+        explanation=explanation, details=details,
     )
 
 
@@ -1056,10 +1139,34 @@ def analyze(ticker: str, cfg: ValuationConfig = DEFAULT_CONFIG) -> Analysis:
         )
         warnings.extend(value_notes)
 
+    # ── 4bis. Juste valeur par `taurus.fair_value` ─────────────────────── #
+    # Composant discrétionnaire de l'algorithme, écrit pour ce tableau de bord :
+    # rien dans Taurus ne l'importe, aucune quantité d'ordre ne le lit, et
+    # l'appeler n'écrit aucun fichier que la stratégie relira. On l'IMPORTE au
+    # lieu de le recopier : le modèle de valorisation a changé trois fois en
+    # cinq semaines, et chaque copie affichait entre deux reports un modèle déjà
+    # abandonné en amont.
+    #
+    # Le prix et la capitalisation lui sont passés parce qu'on les a déjà :
+    # l'endpoint de cotation du fournisseur est throttlé bien avant ses états
+    # financiers, et sans eux il n'y a ni écart au prix ni croissance implicite.
+    fv = fair_value_bridge.estimate(
+        symbol, region=guess.region, currency=quote_currency,
+        price=price, market_cap=market_cap,
+        required_return=cfg.required_return, cfg=cfg,
+    )
+    if fv is None:
+        warnings.append(fair_value_bridge.unavailable_message(cfg))
+    else:
+        for note in (fv.get("notes") or []):
+            warnings.append(str(note))
+        if fv.get("ok"):
+            sources["juste valeur"] = f"taurus.fair_value ({fv.get('universe')})"
+
     # ── 5. Piliers, score composite, verdict ───────────────────────────── #
     pillars = [
         _build_alpha_pillar(alpha_result, cfg),
-        _build_valuation_pillar(intrinsic, credit, cfg),
+        _build_valuation_pillar(fv, intrinsic, credit, cfg),
         _build_momentum_pillar(momentum_result, cfg),
     ]
 
@@ -1067,25 +1174,46 @@ def analyze(ticker: str, cfg: ValuationConfig = DEFAULT_CONFIG) -> Analysis:
     composite = _combine(pillars, crash_regime, cfg)
     verdict, label = _verdict_from_score(composite, cfg)
 
-    # ── Prix cible : AUCUN, et c'est volontaire ────────────────────────── #
-    # Le seul pilier qui estimait un niveau de prix était la valorisation, et
-    # son niveau est dominé par l'absence des incorporels dans la base de
-    # capital comptable (voir `_build_valuation_pillar`). L'algorithme de
-    # production a mesuré la conséquence sur le CAC 40 — Schneider cours
-    # 236,05 cible 51,42, Safran 313,30 / 54,61, L'Oréal 443,80 / 102,14 — et a
-    # cessé d'émettre un prix cible que ce modèle ne peut pas soutenir, en
-    # affichant la raison à la place. Un prix cible fabriqué est pire que pas
-    # de prix cible.
+    # ── Juste valeur et fourchette ─────────────────────────────────────── #
+    # Il y a désormais un prix, parce que `taurus.fair_value` en produit un
+    # depuis l'EBIT et non depuis la valeur comptable. Mais jamais un nombre
+    # nu : la fourchette l'accompagne toujours, et le taux qui l'a produit est
+    # affiché à côté, jamais en réglage caché.
     #
-    # L'alpha et le momentum ne fixent pas de niveau non plus : ils mesurent
-    # des RENDEMENTS sur soixante et douze mois, invariants au cours du jour.
-    # Il n'existe donc aucun cours auquel le verdict basculerait, et prétendre
-    # le contraire reviendrait à inventer une zone d'achat.
+    # La « zone d'achat » reste sans objet, et c'est délibéré. Elle traduisait
+    # le seuil du VERDICT en cours ; or le pilier de valorisation ne rend pas de
+    # verdict (son niveau absolu n'est pas tranché), et l'alpha comme le
+    # momentum mesurent des RENDEMENTS, invariants au cours du jour. Nommer le
+    # bas de la fourchette « zone d'achat » en ferait un déclencheur, ce que le
+    # modèle ne soutient pas.
     fair_value = float("nan")
+    fair_low = float("nan")
+    fair_high = float("nan")
+    fair_band = float("nan")
+    valuation_mode = ""
+    rate_used = float("nan")
     upside = float("nan")
+    if fv is not None and fv.get("ok"):
+        def _as_float(key):
+            try:
+                out = float(fv.get(key))           # type: ignore[arg-type]
+            except (TypeError, ValueError):
+                return float("nan")
+            return out if math.isfinite(out) else float("nan")
+
+        fair_value = _as_float("fair_value")
+        fair_low, fair_high = _as_float("low"), _as_float("high")
+        fair_band = _as_float("band_pct")
+        valuation_mode = str(fv.get("mode") or "")
+        rate_used = _as_float("wacc")
+        upside = _as_float("upside_pct")
+        if not math.isfinite(upside) and math.isfinite(fair_value) \
+                and math.isfinite(price) and price > 0:
+            upside = (fair_value / price - 1.0) * 100.0
+
     buy_below_price = float("nan")
     sell_above_price = float("nan")
-    buy_reason = "modele_sans_niveau"
+    buy_reason = "fourchette_affichee"
 
     # Le pilier de valorisation ne score pas (voir `_build_valuation_pillar`) :
     # sans facteurs Fama-French, l'alpha et le momentum tombent aussi, et il ne
@@ -1119,6 +1247,11 @@ def analyze(ticker: str, cfg: ValuationConfig = DEFAULT_CONFIG) -> Analysis:
         buy_below=buy_below_price,
         sell_above=sell_above_price,
         buy_below_reason=buy_reason,
+        fair_value_low=fair_low,
+        fair_value_high=fair_high,
+        fair_value_band_pct=fair_band,
+        valuation_mode=valuation_mode,
+        required_return_used=rate_used,
         pillars=pillars,
         warnings=warnings,
         data_sources=sources,

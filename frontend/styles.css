@@ -394,3 +394,14 @@ body {
   .verdict-head h2 { font-size: 20px; }
   .metric dd { font-size: 16px; }
 }
+
+/* Fourchette de juste valeur, sous le centre : le prix ne s'affiche jamais
+   seul, la fourchette fait partie du chiffre. */
+.metric-range {
+  display: block;
+  margin-top: 0.15rem;
+  font-size: 0.72em;
+  font-weight: 400;
+  opacity: 0.72;
+  white-space: nowrap;
+}

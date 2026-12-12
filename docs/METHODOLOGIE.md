@@ -134,6 +134,36 @@ de 40 % » veut dire « surévaluée de 40 % *si* ce taux est le bon ».
   marché émergent reçoit le taux sans risque et la prime de marché
   **américains** — 6,8 % contre 4,8 % au Japon — et un avertissement le dit.
 
+### 2.6 Vérification de bout en bout, mesurée
+
+Microsoft, mode estimé, à travers `analyze()` :
+
+| | |
+|---|---|
+| Cours | 439,91 USD |
+| Juste valeur | **315,76** (262,74 – 361,06), ±15,6 % |
+| Taux | 10,52 % (coût du capital estimé) |
+| Écart au juste prix | −28,2 % |
+| Part venant de la perpétuité | **55,6 %** |
+| Croissance retenue | 15,0 %, **plafonnée** depuis 21,9 % |
+| Croissance implicite du cours | 25,5 %, soit +3,7 points |
+
+Les quatre limites se sont manifestées d'elles-mêmes sur ce seul titre :
+
+- la valeur terminale fait 55,6 % du prix — dans la bande documentée ;
+- le plafond de croissance a mordu, avec la note qui l'accompagne :
+  « growth capped from 21.9% to 15.0% (cannot exceed ROIC 28.6%, nor 15%) » ;
+- l'omission des charges SMB/HML/RMW/CMA est signalée ;
+- la base de capital constante est signalée comme biais prudent.
+
+JPMorgan, dans la même exécution, a déclenché la branche « quota » :
+`likely_quota: True`, après que le journal de l'amont ait annoncé
+« Only 30% of names resolved and no usable earlier cache ». C'est le
+comportement voulu — et une réserve à connaître : pour une banque, ce motif
+peut masquer le vrai motif « pas d'EBIT », le module vérifiant la croissance
+avant le résultat d'exploitation. Avec un quota disponible, une banque ressort
+bien en « no EBIT ».
+
 ### 2.6 Modigliani-Miller : écran de crédit seulement
 
 Sa valeur non endettée était déduite du cours, si bien que son écart se

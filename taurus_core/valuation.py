@@ -655,11 +655,19 @@ def _summary(analysis_ticker: str, verdict: str, label: str, score: float,
             "le modèle Taurus justifie."
         )
 
-    if math.isfinite(upside) and abs(upside) > 0.5:
-        opening += (
-            f" La juste valeur Modigliani-Miller implique un potentiel de "
-            f"{upside:+.0f} % par rapport au cours actuel."
-        )
+    # L'écart au juste prix N'ENTRE PAS dans le résumé comme un « potentiel ».
+    #
+    # Deux raisons, mesurées. D'abord le libellé était périmé : la juste valeur
+    # ne vient plus de Modigliani-Miller mais d'un flux de trésorerie actualisé.
+    # Ensuite et surtout, le mettre là en faisait un VERDICT, alors que le
+    # pilier qui le produit n'en rend pas : au taux exigé presque tout ressort
+    # surévalué, mécaniquement. Live Nation l'a montré — verdict « sous-évaluée »
+    # (alpha +28,4 %/an, momentum 1,43 contre 0,73) juste à côté d'un
+    # « potentiel de −83 % », deux phrases qui se contredisent dans la même
+    # carte alors qu'elles répondent à deux questions différentes.
+    #
+    # L'écart reste affiché sur la carte, étiqueté comme un rang, avec le taux
+    # qui l'a produit. Il n'a pas sa place dans la phrase qui porte le verdict.
 
     # Le désaccord entre piliers est l'information la plus utile : c'est lui
     # qui explique un score composite modéré, et c'est à l'analyste de le

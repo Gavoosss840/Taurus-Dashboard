@@ -1036,3 +1036,22 @@ def test_the_rate_shown_is_the_required_one_not_the_wacc(stub_providers):
     assert pillar.details["wacc"] == pytest.approx(0.0904)
     assert pillar.details["cost_of_equity"] == pytest.approx(0.1079)
     assert "9.04" in pillar.explanation or "9,04" in pillar.explanation
+
+
+def test_the_summary_does_not_turn_the_gap_into_a_verdict(stub_providers):
+    """Live Nation : « sous-évaluée » à côté d'un « potentiel de −83 % ».
+
+    Les deux phrases répondent à deux questions différentes — le verdict vient
+    de l'alpha et du momentum, l'écart vient d'un flux actualisé au taux exigé
+    auquel presque tout ressort surévalué. Les juxtaposer dans la même phrase
+    les faisait se contredire.
+    """
+    stub_providers["fair_value"] = build_fair_value(
+        195.93, fair_value=32.97, low=30.49, high=33.17, band_pct=4.06,
+        upside_pct=-83.17, mode="required",
+    )
+    result = analyze("TEST", CFG)
+    assert "potentiel" not in result.summary
+    assert "Modigliani" not in result.summary
+    # L'écart reste disponible, étiqueté comme un rang sur la carte.
+    assert result.upside_pct == pytest.approx(-83.17)

@@ -24,6 +24,35 @@ Où la passerelle cherche le dépôt
 1. `cfg.taurus_path`, c'est-à-dire la variable d'environnement `TAURUS_PATH` ;
 2. un dossier voisin nommé `Trading-strategy-Taurus` ;
 3. un paquet `taurus` déjà importable (`pip install -e`).
+
+Le taux exigé est OBLIGATOIRE
+----------------------------
+Omettre `required_return` sélectionne silencieusement le mode « taux estimé »,
+dont la fourchette fait 15 à 30 % par construction — et qui télécharge le panel
+entier d'un univers pour construire son pool sectoriel de bêtas. En mode exigé
+la fourchette tombe vers 5 % et aucun pool n'est construit : sept titres en
+vingt et une secondes.
+
+La passerelle résout donc toujours un taux : celui de la configuration s'il est
+fixé, sinon celui que l'amont suggère (taux sans risque + prime de marché de
+long terme). Le champ `band_note` que le module renvoie est non vide quand on
+s'est retrouvé dans le mauvais mode ; la passerelle le traite comme une erreur
+de configuration, pas comme une remarque.
+
+L'unité de prix, mesurée et non supposée
+----------------------------------------
+Londres cote en pence, Tel Aviv en agorot, Johannesburg en cents. La
+documentation de l'amont demande de passer `price=` « dans la même unité que la
+cotation », mais le code dit l'inverse dès que le nombre d'actions est connu :
+`fair_value = valeur_des_capitaux_propres / actions`, donc dans l'unité
+PRINCIPALE de la devise de publication. Mesuré sur Shell (SHEL.L) :
+
+    price=3832,5 (pence)  ->  upside_pct = −98,4 %
+    price=38,325 (livres) ->  upside_pct = +60,9 %
+
+La passerelle passe donc le prix NORMALISÉ par `fx.normalise_currency`, c'est-à-
+dire en unité principale. Avec le prix en pence, le tableau de bord afficherait
+une surévaluation catastrophique sur chaque titre londonien.
 """
 
 from __future__ import annotations
@@ -35,23 +64,20 @@ import sys
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+from . import cache
 from .config import DEFAULT_CONFIG, ValuationConfig
 
 logger = logging.getLogger(__name__)
 
-# Région du tableau de bord → univers de l'algorithme. L'univers y fixe le taux
-# sans risque, la prime de marché de long terme et le pool sectoriel de bêtas.
-_REGION_UNIVERSE: Dict[str, str] = {
-    "north_america": "sp500",
-    "europe":        "stoxx_eur",
-    "japan":         "nikkei225",
-}
-
-# Un titre d'une région sans équivalent chez l'algorithme est valorisé avec le
-# taux sans risque et la prime de marché AMÉRICAINS. Ce n'est pas neutre — la
-# prime japonaise de long terme ressort à 4,8 % contre 6,8 % en Amérique du
-# Nord — donc c'est dit, pas masqué.
-_REGION_WITHOUT_COUNTERPART = ("asia_pacific", "emerging")
+# `universe` n'est plus transmis : depuis la couverture mondiale de l'amont, la
+# devise, l'unité de cotation et la région de primes se déduisent du suffixe du
+# ticker — 39 places et cinq régions de primes, Asie-Pacifique et marchés
+# émergents compris. La table région → univers que la passerelle portait
+# auparavant forçait un univers américain pour ces deux régions, avec
+# l'avertissement qui allait avec ; elle n'a plus lieu d'être.
+#
+# Un suffixe inconnu retombe sur le dollar et la région américaine, et le
+# module émet alors sa propre note : une mauvaise devise est un mauvais prix.
 
 _MODULE_MEMO: Dict[str, object] = {}
 
@@ -108,29 +134,41 @@ def unavailable_message(cfg: ValuationConfig = DEFAULT_CONFIG) -> str:
     )
 
 
-def universe_for(region: str, currency: str = "") -> Tuple[str, Optional[str]]:
-    """Univers de l'algorithme pour une région, et l'avertissement éventuel."""
-    if region == "europe" and (currency or "").upper() == "GBP":
-        # L'univers britannique porte la bonne devise de cotation ; l'univers
-        # en euros convertirait une cotation en pence par le taux EUR.
-        return "stoxx_uk", None
-    universe = _REGION_UNIVERSE.get(region)
-    if universe:
-        return universe, None
-    note = (
-        f"La région « {region} » n'a pas d'univers correspondant dans "
-        "l'algorithme : le taux sans risque, la prime de marché de long terme "
-        "et le pool sectoriel de bêtas sont ceux des États-Unis. La prime "
-        "américaine valant 6,8 % contre 4,8 % au Japon, l'écart n'est pas "
-        "négligeable et le prix obtenu est à lire comme un ordre de grandeur."
-    )
-    return "sp500", note
+def resolved_rate(cfg: ValuationConfig = DEFAULT_CONFIG) -> Tuple[Optional[float], str]:
+    """Taux exigé effectif, et d'où il vient.
+
+    Jamais None : omettre le taux bascule en mode estimé, dont la fourchette
+    fait 15 à 30 % et qui télécharge le panel entier d'un univers.
+    """
+    configured = getattr(cfg, "required_return", None)
+    if configured is not None:
+        return float(configured), "configuration"
+
+    def _produce():
+        module = load_module(cfg)
+        if module is None:
+            return None
+        try:
+            return module.suggested_required_return("sp500")
+        except Exception as exc:
+            logger.warning("Taux suggéré indisponible (%s).", exc)
+            return None
+
+    # Le taux suggéré exige les primes longues de Kenneth French : on le
+    # mémorise, il ne bouge qu'avec le fichier mensuel.
+    data = cache.memoize("fair_value_suggested_rate_v1", _produce, cfg)
+    if not data:
+        return None, "indisponible"
+    try:
+        return float(data["required_return"]), "suggéré par l'algorithme"
+    except (KeyError, TypeError, ValueError):
+        return None, "indisponible"
 
 
 def estimate(
     ticker: str,
     *,
-    region: str = "north_america",
+    region: str = "",
     currency: str = "",
     price: Optional[float] = None,
     market_cap: Optional[float] = None,
@@ -139,23 +177,29 @@ def estimate(
 ) -> Optional[Dict]:
     """Appelle `taurus.fair_value` et renvoie son dictionnaire, ou None.
 
-    `price` et `market_cap` sont transmis parce que le tableau de bord les a
-    déjà : l'endpoint de cotation du fournisseur est throttlé bien avant ses
-    états financiers, et sans eux il n'y a ni écart au prix ni croissance
-    implicite.
+    `region` et `currency` ne servent plus à choisir un univers — le module les
+    déduit du suffixe du ticker — mais restent acceptés pour la compatibilité
+    des appelants.
+
+    `price` doit être dans l'unité PRINCIPALE de la devise, pas dans la
+    sous-unité de cotation : voir l'en-tête du module pour la mesure.
     """
     module = load_module(cfg)
     if module is None:
         return None
 
-    universe, note = universe_for(region, currency)
-    kwargs: Dict[str, object] = {"universe": universe}
+    rate = required_return
+    source = "appelant"
+    if rate is None:
+        rate, source = resolved_rate(cfg)
+
+    kwargs: Dict[str, object] = {}
     if price is not None and math.isfinite(price) and price > 0:
         kwargs["price"] = float(price)
     if market_cap is not None and math.isfinite(market_cap) and market_cap > 0:
         kwargs["market_cap"] = float(market_cap)
-    if required_return is not None:
-        kwargs["required_return"] = float(required_return)
+    if rate is not None:
+        kwargs["required_return"] = float(rate)
 
     try:
         result = module.fair_value(ticker, **kwargs)
@@ -164,33 +208,41 @@ def estimate(
         return {
             "ticker": ticker, "ok": False,
             "reason": f"le module de valorisation a échoué ({type(exc).__name__})",
-            "mode": "required" if required_return is not None else "estimated",
+            "mode": "required" if rate is not None else "estimated",
         }
 
-    if note:
-        result.setdefault("notes", []).append(note)
-    result["universe"] = universe
+    result["rate_source"] = source
+    if rate is None:
+        # On n'a pas pu résoudre de taux : le module est donc parti en mode
+        # estimé, ce qui est une erreur de configuration côté tableau de bord
+        # et non une propriété du titre.
+        result.setdefault("notes", []).append(
+            "Aucun taux exigé n'a pu être résolu : le calcul est parti en mode "
+            "« taux estimé », dont la fourchette fait 15 à 30 % par "
+            "construction. Fixez TAURUS_REQUIRED_RETURN."
+        )
     return result
 
 
 def suggested_rate(
-    region: str = "north_america",
+    region: str = "",
     cfg: ValuationConfig = DEFAULT_CONFIG,
 ) -> Optional[Dict]:
-    """Taux sans risque + prime de marché de long terme de la région.
+    """Taux sans risque + prime de marché de long terme, tel que l'amont le donne.
 
     C'est un CHOIX, pas une estimation par titre : le même seuil pour toutes
     les sociétés, donc son erreur sort du calcul et la fourchette tombe vers
     5 % au lieu de 15 à 30 %. Le prix à payer est qu'il ignore le risque propre
     à la société — une compagnie des eaux et un fabricant de semi-conducteurs
-    reçoivent le même seuil.
+    reçoivent le même seuil. Pour COMPARER des titres c'est un avantage,
+    l'hypothèse partagée s'annule ; pour un verdict absolu sur un titre isolé
+    c'est une simplification qu'il faut connaître.
     """
     module = load_module(cfg)
     if module is None:
         return None
-    universe, _ = universe_for(region)
     try:
-        return module.suggested_required_return(universe)
+        return module.suggested_required_return("sp500")
     except Exception as exc:
         logger.warning("Taux suggéré indisponible (%s).", exc)
         return None

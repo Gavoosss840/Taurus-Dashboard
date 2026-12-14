@@ -131,16 +131,23 @@ class ValuationConfig:
     # un paquet `taurus` déjà installé.
     taurus_path: str = field(default_factory=lambda: os.environ.get("TAURUS_PATH", ""))
 
-    # Taux de rendement exigé. Donné, il cesse d'être une estimation et devient
-    # une décision : son erreur sort du calcul et la fourchette de juste valeur
-    # tombe de ±15-30 % à ±3-8 %. Omis (None), le taux est estimé depuis le
-    # bêta du titre et la prime de marché de long terme de sa région.
+    # Taux de rendement exigé, OBLIGATOIRE côté tableau de bord.
     #
-    # Le défaut est None, donc le mode ESTIMÉ : il répond à « combien ça
-    # vaut », et sa fourchette large est la vérité sur cette question. Au taux
-    # suggéré (10,79 % aux États-Unis) tout ressort surévalué de 17 à 55 %, ce
-    # qui ne se lit pas comme un verdict mais comme un classement — et un
-    # tableau de bord mono-titre n'a pas de classement.
+    # L'omettre sélectionne silencieusement le mode « taux estimé », dont la
+    # fourchette fait 15 à 30 % PAR CONSTRUCTION et qui télécharge le panel
+    # entier d'un univers pour construire un pool sectoriel de bêtas. En mode
+    # exigé la fourchette tombe vers 5 % et aucun pool n'est construit : sept
+    # titres en vingt et une secondes.
+    #
+    # Laissé à None, la passerelle résout le taux que l'amont suggère — taux
+    # sans risque plus prime de marché de long terme, mesuré à 10,8-11,1 % pour
+    # les États-Unis. Elle ne transmet donc JAMAIS d'appel sans taux.
+    #
+    # Le contrepoids à connaître : ce taux ignore le risque propre à la société,
+    # une compagnie des eaux et un fabricant de semi-conducteurs reçoivent le
+    # même seuil. Pour comparer des titres c'est un avantage, l'hypothèse
+    # partagée s'annule ; pour un verdict absolu sur un titre isolé c'est une
+    # simplification qu'il faut connaître.
     required_return: float | None = field(
         default_factory=lambda: (
             float(os.environ["TAURUS_REQUIRED_RETURN"])

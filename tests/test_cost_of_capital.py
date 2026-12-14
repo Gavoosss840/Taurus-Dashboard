@@ -129,11 +129,16 @@ def test_a_noisy_region_is_pulled_towards_the_pooled_mean(monkeypatch):
     # Construites UNE fois : un générateur partagé renverrait une série
     # différente à chaque appel, et le test comparerait deux échantillons.
     frames = {}
-    for region, (mean, vol) in (("north_america", (0.0060, 0.040)),
-                                ("japan", (0.0019, 0.075))):
+    for seed, (region, (mean, vol)) in enumerate(
+        (("north_america", (0.0060, 0.040)), ("japan", (0.0019, 0.075)))
+    ):
         # Amérique du Nord : prime franche et peu dispersée. Japon : moyenne
         # faible noyée dans une volatilité presque deux fois plus grande.
-        rng = np.random.default_rng(abs(hash(region)) % (2 ** 32))
+        #
+        # Graine explicite, et surtout pas `hash(region)` : le hachage des
+        # chaînes est randomisé par processus, ce qui rendait ce test
+        # dépendant de PYTHONHASHSEED — il a passé par chance jusqu'ici.
+        rng = np.random.default_rng(1000 + seed)
         frames[region] = pd.DataFrame(
             {"Mkt-RF": rng.normal(mean, vol, len(index)),
              "SMB": rng.normal(0.001, 0.03, len(index)),

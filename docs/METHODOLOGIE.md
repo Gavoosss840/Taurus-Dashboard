@@ -61,7 +61,35 @@ La passerelle (`taurus_core/fair_value_bridge.py`) cherche dans l'ordre
 `TAURUS_PATH`, un dossier voisin `Trading-strategy-Taurus`, puis un paquet
 `taurus` déjà installé.
 
-### 2.2 Deux modes, et la différence est tout le sujet
+### 2.2 Le taux exigé est obligatoire, et l'unité du prix se mesure
+
+**Deux pièges, tous deux corrigés après mesure.**
+
+*Le mode.* Omettre `required_return` sélectionne **silencieusement** le mode
+« taux estimé » : fourchette de 15 à 30 % par construction, et téléchargement
+du panel entier d'un univers pour bâtir un pool sectoriel de bêtas. En mode
+exigé la fourchette tombe vers 5 % et aucun pool n'est construit — sept titres
+en vingt et une secondes. La passerelle résout donc toujours un taux : celui de
+la configuration, sinon celui que l'amont suggère. Le champ `band_note` que le
+module renvoie est non vide exactement quand on s'est retrouvé dans le mauvais
+mode ; le tableau de bord le traite comme une **erreur de configuration**, pas
+comme une remarque.
+
+*L'unité du prix.* La documentation de l'amont demande de passer `price=` dans
+l'unité de la cotation — donc en pence pour Londres. Le code dit l'inverse dès
+que le nombre d'actions est connu : `fair_value = capitaux propres / actions`,
+donc dans l'unité **principale** de la devise de publication. Mesuré sur Shell :
+
+| `price` transmis | `upside_pct` |
+|---|---|
+| 3 832,5 (pence) | **−98,4 %** |
+| 38,325 (livres) | **+60,9 %** |
+
+Le tableau de bord transmet donc le prix **normalisé** par
+`fx.normalise_currency`. Avec le prix en pence, chaque titre londonien,
+israélien ou sud-africain aurait affiché une surévaluation catastrophique.
+
+### 2.3 Les deux modes, et la différence est tout le sujet
 
 | | taux exigé donné | taux estimé (défaut) |
 |---|---|---|
@@ -81,7 +109,23 @@ terme de la région, soit **10,79 % pour les États-Unis** — mais à ce taux
 **tout ressort surévalué**, de −17 % à −55 % sur AAPL, MSFT, KO, JNJ, XOM, PG
 et NVDA. C'est mécanique : plus le taux exigé est haut, plus tout paraît cher.
 
-### 2.3 Les quatre limites, affichées et non masquées
+### 2.3bis Le taux affiché est le taux EXIGÉ, pas le WACC
+
+En mode exigé, le module pose `cost_of_equity = required_return`, puis en déduit
+un coût moyen du capital qui y mêle le coût de la dette de la société. Mesuré au
+même taux exigé :
+
+| | taux exigé | WACC effectif |
+|---|---|---|
+| Shell (très endettée) | ~11 % | **9,04 %** |
+| Microsoft (peu endettée) | ~11 % | **10,68 %** |
+
+L'écart vient de leur dette, pas d'une décision. Afficher le WACC sous le
+libellé « taux exigé » laisserait croire que le seuil change d'un titre à
+l'autre. La carte montre donc le **taux exigé** ; le WACC figure dans le détail
+du pilier, puisque c'est lui qui actualise effectivement.
+
+### 2.4 Les quatre limites, affichées et non masquées
 
 1. **La valeur terminale fait 55 à 70 % de la réponse** (mesuré 43 % sur
    AAPL). Le prix est donc majoritairement une hypothèse sur la perpétuité, pas
@@ -99,23 +143,32 @@ et NVDA. C'est mécanique : plus le taux exigé est haut, plus tout paraît cher
    sur le S&P 500, KO sortait à 0,12 (t = 0,60, R² = 0,01) et XOM à **−0,48**.
    `beta_source` trace la chaîne entière.
 
-### 2.4 Ce pilier ne rend pas de verdict
+### 2.5 Un rang, pas un verdict
 
 Mesurée sur le S&P 500, la juste valeur médiane du modèle ressort autour de
 **0,58× le prix**. Soit le marché est cher sous ces hypothèses, soit le modèle
 rate encore quelque chose — probablement l'immatériel passé en charges. **Ce
 n'est pas tranché.**
 
+Au taux exigé, **presque tout ressort surévalué** — de −17 % à −55 % sur AAPL,
+MSFT, KO, JNJ, XOM, PG et NVDA. C'est mécanique : plus le taux exigé est haut,
+plus tout paraît cher. Ce n'est **pas un signal de vente**.
+
 La partie robuste est le **classement** entre titres : quand le taux bouge d'un
-point, seuls 4 à 7 % des verdicts relatifs changent. Un tableau de bord
-mono-titre n'a pas de classement, il ne peut donc pas transformer ce niveau en
-verdict. Le pilier garde un score nul et son poids de 30 % est reporté sur
-l'alpha et le momentum ; le verdict d'ensemble repose sur ces deux-là.
+point, seuls 4 à 7 % des verdicts relatifs changent, parce que l'hypothèse de
+taux est partagée et s'annule dans la comparaison. « La moins chère des sept »
+tient ; « surévaluée de 40 % » veut dire « surévaluée de 40 % *si* ce taux est
+le bon », et deux points de moins changent la réponse.
+
+Un tableau de bord mono-titre n'a pas de classement, il ne peut donc pas
+transformer ce niveau en verdict. Le pilier garde un score nul et son poids de
+30 % est reporté sur l'alpha et le momentum ; le verdict d'ensemble repose sur
+ces deux-là, et l'écart affiché est étiqueté comme un rang.
 
 Le taux est affiché **à côté** du prix, jamais en réglage caché : « surévaluée
 de 40 % » veut dire « surévaluée de 40 % *si* ce taux est le bon ».
 
-### 2.5 Ce que le modèle refuse de valoriser
+### 2.6 Ce que le modèle refuse de valoriser
 
 - **Les banques** : `ok: false, reason: "no EBIT"`. Un établissement financier
   n'a pas de résultat d'exploitation au sens industriel, et un flux de
@@ -129,14 +182,25 @@ de 40 % » veut dire « surévaluée de 40 % *si* ce taux est le bon ».
   d'intervalle, le temps que le quota tombe. Le tableau de bord le nomme comme
   tel et conseille de lancer `--mode orders` côté algorithme d'abord, ce qui
   remplit le cache des fondamentaux que le tableau de bord relit ensuite.
-- **Les régions sans équivalent** : l'algorithme n'a d'univers que pour
-  l'Amérique du Nord, l'Europe et le Japon. Un titre d'Asie-Pacifique ou d'un
-  marché émergent reçoit le taux sans risque et la prime de marché
-  **américains** — 6,8 % contre 4,8 % au Japon — et un avertissement le dit.
+- **Un suffixe inconnu** : la devise, l'unité de cotation et la région se
+  déduisent du suffixe du ticker — 39 places, cinq régions de primes
+  (US 6,77 %, Europe 6,20 %, Asie-Pacifique hors Japon 6,65 %, Émergents
+  6,76 %, Japon 4,82 %). Un suffixe non reconnu retombe sur le dollar et la
+  région américaine, avec une note : une mauvaise devise est un mauvais prix.
+  Le tableau de bord ne force plus aucun univers.
+- **Le taux sans risque reste celui des bons du Trésor américain**, quelle que
+  soit la région : les fichiers internationaux de Kenneth French n'en portent
+  pas d'autre. Il plafonne la croissance perpétuelle, donc pour une société
+  japonaise ou suisse il faudrait le taux local. Une note le signale hors
+  États-Unis — vérifié sur Shell : « risk-free is the US T-bill (4.32%) ».
+- **Une croissance plafonnée rend la fourchette asymétrique** et plus étroite
+  **sans être plus sûre**. Mesuré sur Shell : croissance ramenée de −11,1 % à
+  0,0 %, et `low` confondu avec le centre à 61,65.
 
-### 2.6 Vérification de bout en bout, mesurée
+### 2.7 Vérification de bout en bout, mesurée
 
-Microsoft, mode estimé, à travers `analyze()` :
+Première vérification, en mode estimé (avant le passage au mode exigé
+obligatoire) — Microsoft, à travers `analyze()` :
 
 | | |
 |---|---|
@@ -156,7 +220,30 @@ Les quatre limites se sont manifestées d'elles-mêmes sur ce seul titre :
 - l'omission des charges SMB/HML/RMW/CMA est signalée ;
 - la base de capital constante est signalée comme biais prudent.
 
-JPMorgan, dans la même exécution, a déclenché la branche « quota » :
+Seconde vérification, après le passage au **mode exigé** et la correction de
+l'unité de prix :
+
+| | Shell (`SHEL.L`) | Microsoft (`MSFT`) |
+|---|---|---|
+| Cours | 36,25 GBP | 439,91 USD |
+| Juste valeur | 63,32 (63,32 – 68,75) | 309,35 (290,68 – 309,35) |
+| Demi-largeur | **±4,3 %** | **±3,0 %** |
+| Mode | required | required |
+| Taux exigé | 11 % (suggéré) | 11 % (suggéré) |
+| Écart | **+74,7 %** | **−29,7 %** |
+| Région | Europe (du suffixe) | US |
+| `band_note` | vide ✓ | vide ✓ |
+| Part perpétuité | 42 % | 55 % |
+
+Shell à +74,7 % confirme la correction d'unité : avec le prix en pence le même
+appel renvoyait −98,4 %. Les fourchettes de 3 à 4,3 % confirment le mode exigé,
+contre 7,1 % mesurés en mode estimé sur Apple. Les deux notes attendues sont
+présentes sur Shell — bon du Trésor américain comme taux sans risque hors
+États-Unis, et croissance plafonnée de −11,1 % à 0,0 %, ce qui rend la
+fourchette asymétrique (`low` confondu avec le centre) **plus étroite sans être
+plus sûre**.
+
+JPMorgan, lors d'une exécution antérieure, a déclenché la branche « quota » :
 `likely_quota: True`, après que le journal de l'amont ait annoncé
 « Only 30% of names resolved and no usable earlier cache ». C'est le
 comportement voulu — et une réserve à connaître : pour une banque, ce motif
@@ -164,7 +251,7 @@ peut masquer le vrai motif « pas d'EBIT », le module vérifiant la croissance
 avant le résultat d'exploitation. Avec un quota disponible, une banque ressort
 bien en « no EBIT ».
 
-### 2.6 Modigliani-Miller : écran de crédit seulement
+### 2.8 Modigliani-Miller : écran de crédit seulement
 
 Sa valeur non endettée était déduite du cours, si bien que son écart se
 réduisait à −(détresse + agence)/capitalisation, donc toujours négatif : sur le
@@ -178,7 +265,7 @@ Le revenu résiduel calculé dans le tableau de bord est conservé comme **secon
 lecture** : il part d'une base de capital et non de flux, et son désaccord avec
 le flux actualisé est en soi une information. Il n'entre pas dans le verdict.
 
-### 2.7 Le premier appel est lent
+### 2.9 Le premier appel, et le quota
 
 Le module construit un pool sectoriel de bêtas — prix et fondamentaux de
 l'univers entier — au premier appel ; les suivants sont gratuits. La première

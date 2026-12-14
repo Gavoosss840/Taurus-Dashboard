@@ -44,35 +44,6 @@ def fake_module(result=None, raises=None):
 
 
 # --------------------------------------------------------------------------- #
-#  Région → univers                                                           #
-# --------------------------------------------------------------------------- #
-
-def test_each_region_maps_to_its_universe():
-    assert bridge.universe_for("north_america")[0] == "sp500"
-    assert bridge.universe_for("europe")[0] == "stoxx_eur"
-    assert bridge.universe_for("japan")[0] == "nikkei225"
-
-
-def test_a_sterling_quote_takes_the_british_universe():
-    """L'univers en euros convertirait une cotation en pence au taux EUR."""
-    assert bridge.universe_for("europe", "GBP")[0] == "stoxx_uk"
-    assert bridge.universe_for("europe", "EUR")[0] == "stoxx_eur"
-
-
-@pytest.mark.parametrize("region", bridge._REGION_WITHOUT_COUNTERPART)
-def test_a_region_without_a_counterpart_says_so(region):
-    """Le taux et la prime deviennent américains : ce n'est pas neutre.
-
-    La prime de marché de long terme vaut 6,8 % en Amérique du Nord contre
-    4,8 % au Japon ; appliquer la première à un titre asiatique déplace la
-    valeur de plusieurs dizaines de pourcents.
-    """
-    universe, note = bridge.universe_for(region)
-    assert universe == "sp500"
-    assert note and "États-Unis" in note
-
-
-# --------------------------------------------------------------------------- #
 #  Import optionnel                                                          #
 # --------------------------------------------------------------------------- #
 
@@ -127,12 +98,49 @@ def test_price_and_market_cap_are_passed_through(monkeypatch):
     assert out["_kwargs"]["market_cap"] == 3.4e12
 
 
-def test_a_required_return_switches_the_mode(monkeypatch):
+# --------------------------------------------------------------------------- #
+#  Le taux exigé est obligatoire                                              #
+# --------------------------------------------------------------------------- #
+
+def test_the_callers_rate_is_passed_through(monkeypatch):
     monkeypatch.setattr(bridge, "load_module", lambda cfg=CFG: fake_module({"ok": True}))
     out = bridge.estimate("AAPL", required_return=0.09, cfg=CFG)
     assert out["_kwargs"]["required_return"] == 0.09
-    bare = bridge.estimate("AAPL", cfg=CFG)
-    assert "required_return" not in bare["_kwargs"]
+    assert out["rate_source"] == "appelant"
+
+
+def test_a_configured_rate_wins_over_the_suggestion():
+    cfg = ValuationConfig()
+    cfg.required_return = 0.085
+    assert bridge.resolved_rate(cfg) == (0.085, "configuration")
+
+
+def test_without_a_configured_rate_the_suggestion_is_used(monkeypatch):
+    """Jamais d'appel sans taux : le mode estimé fait 15-30 % et télécharge
+    le panel entier d'un univers."""
+    monkeypatch.setattr(bridge, "load_module", lambda cfg=CFG: fake_module({"ok": True}))
+    monkeypatch.setattr(bridge.cache, "memoize",
+                        lambda key, producer, cfg=None: producer())
+    cfg = ValuationConfig()
+    cfg.required_return = None
+    rate, source = bridge.resolved_rate(cfg)
+    assert rate == 0.1079 and source == "suggéré par l'algorithme"
+
+    out = bridge.estimate("AAPL", cfg=cfg)
+    assert out["_kwargs"]["required_return"] == 0.1079
+
+
+def test_an_unresolvable_rate_is_reported_as_a_misconfiguration(monkeypatch):
+    module = fake_module({"ok": True})
+    module.suggested_required_return = lambda universe: None
+    monkeypatch.setattr(bridge, "load_module", lambda cfg=CFG: module)
+    monkeypatch.setattr(bridge.cache, "memoize",
+                        lambda key, producer, cfg=None: producer())
+    cfg = ValuationConfig()
+    cfg.required_return = None
+    out = bridge.estimate("AAPL", cfg=cfg)
+    assert "required_return" not in out["_kwargs"]
+    assert any("TAURUS_REQUIRED_RETURN" in n for n in out["notes"])
 
 
 def test_a_non_finite_price_is_not_passed(monkeypatch):
@@ -141,19 +149,25 @@ def test_a_non_finite_price_is_not_passed(monkeypatch):
     assert "price" not in out["_kwargs"] and "market_cap" not in out["_kwargs"]
 
 
-def test_the_region_note_is_appended_to_the_models_own(monkeypatch):
+def test_the_models_own_notes_are_left_alone(monkeypatch):
     monkeypatch.setattr(
         bridge, "load_module",
         lambda cfg=CFG: fake_module({"ok": True, "notes": ["note du modèle"]}),
     )
     out = bridge.estimate("0700.HK", region="asia_pacific", cfg=CFG)
-    assert out["notes"][0] == "note du modèle"
-    assert "États-Unis" in out["notes"][1]
+    assert out["notes"] == ["note du modèle"]
 
 
-def test_the_universe_used_is_reported(monkeypatch):
+def test_no_universe_is_forced_on_the_module(monkeypatch):
+    """La devise, l'unité et la région viennent du suffixe du ticker.
+
+    La table région → univers que la passerelle portait forçait un univers
+    américain pour l'Asie-Pacifique et les marchés émergents ; l'amont couvre
+    désormais 39 places et cinq régions de primes.
+    """
     monkeypatch.setattr(bridge, "load_module", lambda cfg=CFG: fake_module({"ok": True}))
-    assert bridge.estimate("7203.T", region="japan", cfg=CFG)["universe"] == "nikkei225"
+    out = bridge.estimate("7203.T", region="japan", cfg=CFG)
+    assert "universe" not in out["_kwargs"]
 
 
 def test_a_raising_module_becomes_a_stated_failure(monkeypatch):

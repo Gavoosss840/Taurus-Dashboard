@@ -911,3 +911,128 @@ def test_the_published_market_cap_is_still_the_one_used(stub_providers):
     stub_providers["fundamentals"] = build_fundamentals(shares_outstanding=1.0e10)
     result = analyze("TEST", CFG)
     assert result.market_cap == pytest.approx(published)
+
+
+# --------------------------------------------------------------------------- #
+#  Le mode exigé, et l'unité du prix                                           #
+# --------------------------------------------------------------------------- #
+
+def test_the_normalised_price_is_what_reaches_the_module(stub_providers):
+    """L'unité principale, pas la sous-unité de cotation.
+
+    Le module calcule sa juste valeur par action depuis les comptes, donc dans
+    l'unité principale de la devise de publication. Mesuré sur Shell : un prix
+    en pence donne un écart de −98,4 %, le même prix en livres +60,9 %. La
+    documentation de l'amont demande l'inverse ; le code et la mesure disent
+    ceci, et une erreur de cent sur chaque titre londonien n'est pas une
+    nuance.
+    """
+    seen = {}
+
+    def spy(ticker, **kw):
+        seen.update(kw)
+        return build_fair_value(kw.get("price") or 100.0)
+
+    # La doublure du fixture est remplacée par un espion, via le même point
+    # d'attache, pour qu'elle soit restaurée en fin de test.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(valuation.fair_value_bridge, "estimate", spy)
+        result = analyze("TEST", CFG)
+
+    # `price` de l'analyse est déjà normalisé par `fx.normalise_currency` :
+    # c'est lui qui doit partir, pas le cours brut en sous-unité.
+    assert seen["price"] == pytest.approx(result.price)
+
+
+def test_a_band_note_is_treated_as_a_configuration_error(stub_providers):
+    """Il est non vide exactement quand le calcul est parti en mode estimé.
+
+    Ce mode fait 15 à 30 % de fourchette par construction et télécharge le
+    panel entier d'un univers : ce n'est pas une remarque, c'est une erreur de
+    réglage du tableau de bord.
+    """
+    stub_providers["fair_value"] = build_fair_value(
+        100.0, mode="estimated",
+        band_note="estimated-rate mode: the band is wide BY CONSTRUCTION",
+    )
+    result = analyze("TEST", CFG)
+    assert any("Erreur de configuration" in w for w in result.warnings)
+    assert any("TAURUS_REQUIRED_RETURN" in w for w in result.warnings)
+
+
+def test_the_required_mode_says_where_the_rate_came_from(stub_providers):
+    stub_providers["fair_value"] = build_fair_value(
+        100.0, mode="required", rate_source="configuration", band_note="",
+    )
+    pillar = next(p for p in analyze("TEST", CFG).pillars if p.key == "valuation")
+    assert "que vous avez fixé" in pillar.explanation
+
+
+def test_the_estimated_mode_is_flagged_as_the_wrong_one(stub_providers):
+    stub_providers["fair_value"] = build_fair_value(100.0, mode="estimated")
+    pillar = next(p for p in analyze("TEST", CFG).pillars if p.key == "valuation")
+    assert "ATTENTION" in pillar.explanation
+    assert "TAURUS_REQUIRED_RETURN" in pillar.explanation
+
+
+def test_the_gap_is_presented_as_a_rank_not_a_verdict(stub_providers):
+    """Au taux exigé presque tout ressort surévalué : c'est mécanique."""
+    pillar = next(p for p in analyze("TEST", CFG).pillars if p.key == "valuation")
+    assert "RANG" in pillar.explanation
+    assert "moins chère des sept" in pillar.explanation
+
+
+def test_a_terminal_share_above_three_quarters_reaches_the_warnings(stub_providers):
+    """Toyota : +40,5 % avec ±1,9 % de fourchette et 87 % de valeur terminale.
+
+    Sans la note, ça ressemble à une occasion sûre.
+    """
+    stub_providers["fair_value"] = build_fair_value(
+        100.0, terminal_share=0.87,
+        notes=["terminal value is 87% of the answer: this price is mostly an "
+               "assumption about perpetual growth"],
+    )
+    result = analyze("TEST", CFG)
+    assert any("87%" in w for w in result.warnings)
+    pillar = next(p for p in result.pillars if p.key == "valuation")
+    assert pillar.details["terminal_share"] == pytest.approx(0.87)
+
+
+def test_the_region_comes_from_the_module_not_from_a_mapping(stub_providers):
+    stub_providers["fair_value"] = build_fair_value(100.0, region="Japan")
+    pillar = next(p for p in analyze("TEST", CFG).pillars if p.key == "valuation")
+    assert pillar.details["region"] == "Japan"
+
+
+def test_an_asymmetric_band_is_accepted(stub_providers):
+    """Quand la croissance est plafonnée, la fourchette devient asymétrique.
+
+    Mesuré sur Shell : low et fair_value confondus à 61,65. Elle est alors plus
+    ÉTROITE sans être plus sûre, et `notes` le dit.
+    """
+    stub_providers["fair_value"] = build_fair_value(
+        100.0, fair_value=61.652, low=61.652, high=66.773, band_pct=4.15,
+        notes=["growth capped from -11.1% to 0.0% (cannot exceed ROIC 15.2%)"],
+    )
+    result = analyze("TEST", CFG)
+    assert result.fair_value_low == pytest.approx(result.fair_value)
+    assert any("capped" in w for w in result.warnings)
+
+
+def test_the_rate_shown_is_the_required_one_not_the_wacc(stub_providers):
+    """Le WACC mêle le coût de la dette : il n'est pas le seuil.
+
+    Mesuré au même taux exigé, Shell ressort à 9,04 % de WACC et Microsoft à
+    10,68 % — l'écart vient de leur dette, pas d'une décision. Afficher le WACC
+    sous le libellé « taux exigé » laisserait croire que le seuil change d'un
+    titre à l'autre.
+    """
+    stub_providers["fair_value"] = build_fair_value(
+        100.0, mode="required", cost_of_equity=0.1079, wacc=0.0904,
+    )
+    result = analyze("TEST", CFG)
+    assert result.required_return_used == pytest.approx(0.1079)
+    pillar = next(p for p in result.pillars if p.key == "valuation")
+    assert pillar.details["wacc"] == pytest.approx(0.0904)
+    assert pillar.details["cost_of_equity"] == pytest.approx(0.1079)
+    assert "9.04" in pillar.explanation or "9,04" in pillar.explanation

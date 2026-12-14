@@ -405,3 +405,21 @@ body {
   opacity: 0.72;
   white-space: nowrap;
 }
+
+/* Notes du modèle de valorisation. Elles ne sont pas décoratives : au-dessus
+   de 75 % de valeur terminale, le prix est une hypothèse sur la perpétuité et
+   non une analyse des dix prochaines années. */
+.valuation-alert {
+  margin: 0 0 1rem;
+  padding: 0.6rem 0.9rem 0.6rem 1.6rem;
+  border-left: 3px solid var(--warn, #b8860b);
+  background: rgba(184, 134, 11, 0.07);
+  border-radius: 4px;
+  font-size: 0.86rem;
+  line-height: 1.45;
+}
+.valuation-alert li { margin: 0.2rem 0; }
+.valuation-alert.alert-strong {
+  border-left-color: var(--negative, #c0392b);
+  background: rgba(192, 57, 43, 0.08);
+}

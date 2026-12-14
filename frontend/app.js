@@ -152,37 +152,75 @@ function renderVerdict(data) {
   if (data.upside_pct !== null && data.upside_pct !== undefined) {
     upside.textContent = formatPercent(data.upside_pct, 1);
     upside.className = data.upside_pct > 0 ? "positive" : "negative";
+    /* RÈGLE 2 — un RANG, pas un verdict. Au taux exigé presque tout ressort
+       surévalué : c'est mécanique, pas un signal de vente. « La moins chère
+       des sept » tient, parce que l'hypothèse de taux est partagée et s'annule
+       dans la comparaison ; « surévaluée de 40 % » ne tient pas. */
     upside.title =
-      "Écart entre le cours et le centre de la fourchette. Mesuré sur le "
-      + "S&P 500, la juste valeur médiane de ce modèle ressort à 0,58× le "
-      + "prix : le niveau absolu n'est pas tranché, seul le classement entre "
-      + "titres est robuste. Lisez donc cet écart comme un rang, pas comme un "
-      + "verdict.";
+      "À lire comme un RANG, pas comme un verdict. Au taux exigé, presque "
+      + "tout ressort surévalué — c'est mécanique. « La moins chère des sept » "
+      + "tient, parce que l'hypothèse de taux est partagée et s'annule dans la "
+      + "comparaison ; « surévaluée de 40 % » veut dire « surévaluée de 40 % "
+      + "SI ce taux est le bon », et deux points de moins changent la réponse.";
   } else {
     upside.textContent = "—";
     upside.className = "";
   }
 
-  /* Le taux s'affiche À CÔTÉ du prix, jamais en réglage caché : « surévaluée
-     de 40 % » veut dire « surévaluée de 40 % SI ce taux est le bon », et deux
-     points de moins changent complètement la réponse. */
+  /* RÈGLE 1 — le taux s'affiche À CÔTÉ du prix, jamais caché dans un réglage.
+     « 136,53 ± 7,2 % à 10,79 % » est complet. Un point de taux en plus déplace
+     le prix de 12 % : sans le taux, la fourchette ment par omission. */
   const band = el("metric-band");
   if (data.required_return_used != null) {
-    band.textContent = formatPercent(data.required_return_used * 100, 2);
-    band.className = "";
-    band.title = data.valuation_mode === "required"
-      ? "Taux de rendement exigé, que VOUS avez fixé. Le taux étant une "
-        + "décision et non une estimation, son erreur sort du calcul : il ne "
-        + "reste que l'incertitude sur la croissance, d'où une fourchette de "
-        + "3 à 8 %."
-      : "Coût du capital estimé, déduit du bêta du titre et de la prime de "
-        + "marché de long terme de sa région. Il porte son erreur "
-        + "d'estimation, d'où une fourchette de 15 à 30 %. Fixer vous-même un "
-        + "taux exigé (TAURUS_REQUIRED_RETURN) la resserre à 3-8 %.";
+    const estime = data.valuation_mode !== "required";
+    band.textContent = formatPercent(data.required_return_used * 100, 2)
+      + (estime ? `${NBSP}⚠` : "");
+    band.className = estime ? "negative" : "";
+    band.title = estime
+      ? "MODE ESTIMÉ — ce n'est pas celui que le tableau de bord doit "
+        + "utiliser. Sa fourchette fait 15 à 30 % par construction, contre "
+        + "environ 5 % en mode exigé, et il télécharge le panel entier d'un "
+        + "univers. Le taux exigé n'a pas pu être résolu : fixez "
+        + "TAURUS_REQUIRED_RETURN."
+      : (vd.rate_source === "configuration"
+          ? "Taux de rendement exigé, que vous avez fixé. Son erreur sort du "
+            + "calcul : il ne reste que l'incertitude sur la croissance, d'où "
+            + "une fourchette d'environ 5 %."
+          : "Taux exigé suggéré par l'algorithme : taux sans risque plus prime "
+            + "de marché de long terme. Même seuil pour toutes les sociétés, "
+            + "donc son erreur sort du calcul — au prix d'ignorer le risque "
+            + "propre à chaque société.");
   } else {
     band.textContent = "—";
     band.className = "";
     band.title = (valuation && valuation.explanation) || "";
+  }
+
+  /* RÈGLE 3 — les notes du modèle et la part de valeur terminale s'affichent.
+     Au-dessus de 75 %, le prix est une hypothèse sur la perpétuité et non une
+     analyse des dix prochaines années : Toyota sort à +40,5 % avec ±1,9 % de
+     fourchette et 87 % de valeur terminale, ce qui sans la note ressemble à
+     une occasion sûre. */
+  const alerte = el("valuation-alert");
+  if (alerte) {
+    const notes = Array.isArray(vd.notes) ? vd.notes.slice() : [];
+    if (vd.band_note) {
+      notes.unshift(
+        "Erreur de configuration : mode « taux estimé », fourchette 15 à 30 % "
+        + "par construction. Fixez TAURUS_REQUIRED_RETURN.");
+    }
+    if (vd.terminal_share != null && vd.terminal_share > 0.75) {
+      alerte.classList.add("alert-strong");
+    } else {
+      alerte.classList.remove("alert-strong");
+    }
+    alerte.hidden = notes.length === 0;
+    alerte.innerHTML = "";
+    notes.forEach((note) => {
+      const li = document.createElement("li");
+      li.textContent = note;
+      alerte.appendChild(li);
+    });
   }
 
   el("metric-mcap").textContent = formatAmount(data.market_cap, data.currency);
@@ -234,8 +272,9 @@ function detailRows(pillar, currency) {
     rows.push(["Demi-largeur", d.band_pct == null ? "—"
       : `±${formatNumber(d.band_pct, 1)}${NBSP}%`]);
     rows.push(["Écart au cours", formatPercent(d.upside_pct, 1)]);
-    rows.push(["Coût moyen du capital (WACC)", pct(d.wacc, 2)]);
-    rows.push(["Coût des fonds propres", pct(d.cost_of_equity, 2)]);
+    rows.push(["Taux de rendement exigé", pct(d.cost_of_equity, 2)]);
+    rows.push(["Taux d'actualisation effectif (WACC)", pct(d.wacc, 2)]);
+    rows.push(["Origine du taux", d.rate_source || "—"]);
     rows.push(["Croissance retenue", d.growth == null ? "—"
       : `${pct(d.growth)}${d.growth_source ? ` (${d.growth_source})` : ""}`]);
     rows.push(["Croissance implicite du cours", d.implied_growth == null
@@ -247,7 +286,7 @@ function detailRows(pillar, currency) {
       : `${pct(d.terminal_share, 0)} du prix`]);
     /* Limite 4 : la chaîne complète du bêta, mutualisé puis réendetté. */
     rows.push(["Origine du bêta", d.beta_source || "—"]);
-    rows.push(["Univers de référence", d.universe || "—"]);
+    rows.push(["Région de primes", d.region || "—"]);
     if (d.residual_income_divergence_pct != null) {
       rows.push(["Seconde lecture (revenu résiduel)",
         `${formatPercent(d.residual_income_divergence_pct, 1)} `

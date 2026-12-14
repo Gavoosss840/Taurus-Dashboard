@@ -367,7 +367,17 @@ def _build_valuation_pillar(
     fair = _num("fair_value")
     low, high = _num("low"), _num("high")
     band = _num("band_pct")
-    rate = _num("wacc")
+    # Le taux à AFFICHER est le taux EXIGÉ, pas le coût moyen du capital. En
+    # mode exigé, le module pose `cost_of_equity = required_return` puis en
+    # déduit un WACC qui y mêle le coût de la dette : mesuré au même taux
+    # exigé, Shell ressort à 9,04 % de WACC et Microsoft à 10,68 %, l'écart
+    # venant de leur dette et non d'une décision. Afficher le WACC sous le
+    # libellé « taux exigé » laisserait croire que le seuil change d'un titre
+    # à l'autre. Le WACC reste dans le détail, puisque c'est lui qui actualise.
+    rate = _num("cost_of_equity")
+    wacc = _num("wacc")
+    if not math.isfinite(rate):
+        rate = wacc
     growth = _num("growth")
     terminal = _num("terminal_share")
     implied = _num("implied_growth")
@@ -383,27 +393,31 @@ def _build_valuation_pillar(
         headline = f"{fair:,.2f}".replace(",", " ")
 
     if mode == "required":
+        origine = ("que vous avez fixé" if fv.get("rate_source") == "configuration"
+                   else "suggéré par l'algorithme : taux sans risque plus prime "
+                        "de marché de long terme")
         amorce = (
-            f"Au taux de rendement exigé de {rate * 100:.2f} %, que VOUS avez "
-            "fixé, la valeur ressort à "
+            f"Au taux de rendement exigé de {rate * 100:.2f} % ({origine}), la "
+            "valeur ressort à "
         )
         regime = (
             " Le taux étant une décision et non une estimation, son erreur sort "
             "du calcul : il ne reste que l'incertitude sur la croissance, d'où "
-            "une fourchette de 3 à 8 %."
+            "une fourchette d'environ 5 %."
         )
     else:
+        # Le mode estimé ne devrait pas se produire : il est 15 à 30 % large et
+        # télécharge le panel entier d'un univers. S'il est là, c'est que le
+        # taux n'a pas pu être résolu.
         amorce = (
-            f"Au coût du capital estimé de {rate * 100:.2f} % — déduit du bêta "
-            "du titre et de la prime de marché de long terme de sa région — la "
-            "valeur ressort à "
+            f"ATTENTION — mode « taux estimé » : au coût du capital estimé de "
+            f"{rate * 100:.2f} %, la valeur ressort à "
         )
         regime = (
-            " La fourchette est large, et c'est la vérité sur la question "
-            "« combien ça vaut » : un point de taux déplace la valeur de 15 à "
-            "20 %, et un point EST l'erreur d'estimation ordinaire — la prime "
-            "de risque américaine porte un écart-type de 1,94 point sur 63 ans. "
-            "Fixer vous-même un taux exigé resserre la fourchette à 3-8 %."
+            " Ce mode n'est pas celui que le tableau de bord doit utiliser : sa "
+            "fourchette fait 15 à 30 % PAR CONSTRUCTION, contre environ 5 % en "
+            "mode exigé, et il télécharge le panel entier d'un univers. Le taux "
+            "exigé n'a pas pu être résolu — fixez TAURUS_REQUIRED_RETURN."
         )
 
     explanation = amorce + f"{fair:,.2f} {currency}".replace(",", " ")
@@ -411,6 +425,12 @@ def _build_valuation_pillar(
         explanation += f", soit ±{band:.1f} % autour de ce centre."
     explanation += regime
 
+    if math.isfinite(wacc) and math.isfinite(rate) and abs(wacc - rate) > 1e-9:
+        explanation += (
+            f" Le flux est actualisé à {wacc * 100:.2f} %, le taux exigé mêlé "
+            "au coût de la dette de la société — c'est pourquoi deux sociétés "
+            "au même seuil n'ont pas le même taux d'actualisation."
+        )
     if math.isfinite(growth):
         source = str(fv.get("growth_source") or "mesurée")
         explanation += (
@@ -432,10 +452,12 @@ def _build_valuation_pillar(
             "perpétuité, pas une mesure des dix prochaines années."
         )
     explanation += (
-        " Ce pilier ne rend pas de verdict et son poids est reporté sur l'alpha "
-        "et le momentum : mesurée sur le S&P 500, la juste valeur médiane "
-        "ressort à 0,58× le prix, et ce niveau absolu n'est pas tranché. Le "
-        "classement entre titres est la partie robuste du modèle."
+        " Cet écart se lit comme un RANG, pas comme un verdict : au taux exigé, "
+        "presque tout ressort surévalué — c'est mécanique, pas un signal de "
+        "vente. « La moins chère des sept » tient, parce que l'hypothèse de "
+        "taux est partagée et s'annule dans la comparaison ; « surévaluée de "
+        "40 % » ne tient pas. Ce pilier ne rend donc pas de verdict et son "
+        "poids est reporté sur l'alpha et le momentum."
     )
 
     details = {
@@ -446,15 +468,18 @@ def _build_valuation_pillar(
         "high": high,
         "band_pct": band,
         "upside_pct": upside,
-        "wacc": rate,
-        "cost_of_equity": _num("cost_of_equity"),
+        "wacc": wacc,
+        "cost_of_equity": rate,
         "growth": growth,
         "growth_source": fv.get("growth_source"),
         "terminal_share": terminal,
         "implied_growth": implied,
         "growth_gap_pts": gap,
         "beta_source": fv.get("beta_source"),
-        "universe": fv.get("universe"),
+        "region": fv.get("region"),
+        "rate_source": fv.get("rate_source"),
+        "band_note": str(fv.get("band_note") or ""),
+        "notes": [str(n) for n in (fv.get("notes") or [])],
         "currency": currency,
     }
     if credit is not None:
@@ -1150,18 +1175,40 @@ def analyze(ticker: str, cfg: ValuationConfig = DEFAULT_CONFIG) -> Analysis:
     # Le prix et la capitalisation lui sont passés parce qu'on les a déjà :
     # l'endpoint de cotation du fournisseur est throttlé bien avant ses états
     # financiers, et sans eux il n'y a ni écart au prix ni croissance implicite.
+    #
+    # Le prix passé est NORMALISÉ, c'est-à-dire dans l'unité principale de la
+    # devise — pas dans la sous-unité de cotation. Londres cote en pence, et le
+    # module calcule sa juste valeur par action depuis les comptes, donc en
+    # livres. Mesuré sur Shell : un prix en pence donne un écart de −98,4 %,
+    # le même prix en livres +60,9 %. La documentation de l'amont demande
+    # l'inverse ; le code et la mesure disent ceci.
     fv = fair_value_bridge.estimate(
         symbol, region=guess.region, currency=quote_currency,
-        price=price, market_cap=market_cap,
-        required_return=cfg.required_return, cfg=cfg,
+        price=price, market_cap=market_cap, cfg=cfg,
     )
     if fv is None:
         warnings.append(fair_value_bridge.unavailable_message(cfg))
     else:
         for note in (fv.get("notes") or []):
             warnings.append(str(note))
+        # `band_note` n'est pas une remarque : il est non vide exactement quand
+        # le calcul est parti en mode « taux estimé », dont la fourchette fait
+        # 15 à 30 % par construction et qui télécharge un univers entier. C'est
+        # une erreur de configuration du tableau de bord.
+        band_note = str(fv.get("band_note") or "").strip()
+        if band_note:
+            warnings.append(
+                "Erreur de configuration : aucun taux de rendement exigé n'a "
+                "été transmis, le calcul est donc parti en mode « taux estimé ». "
+                "La fourchette qui s'affiche fait 15 à 30 % par construction et "
+                "n'est pas comparable à celle du mode exigé (~5 %). "
+                "Fixez TAURUS_REQUIRED_RETURN. Message du module : " + band_note
+            )
         if fv.get("ok"):
-            sources["juste valeur"] = f"taurus.fair_value ({fv.get('universe')})"
+            sources["juste valeur"] = (
+                f"taurus.fair_value ({fv.get('region') or '?'}, "
+                f"{fv.get('rate_source') or '?'})"
+            )
 
     # ── 5. Piliers, score composite, verdict ───────────────────────────── #
     pillars = [
@@ -1205,7 +1252,10 @@ def analyze(ticker: str, cfg: ValuationConfig = DEFAULT_CONFIG) -> Analysis:
         fair_low, fair_high = _as_float("low"), _as_float("high")
         fair_band = _as_float("band_pct")
         valuation_mode = str(fv.get("mode") or "")
-        rate_used = _as_float("wacc")
+        # Le taux EXIGÉ, pas le WACC : voir `_build_valuation_pillar`.
+        rate_used = _as_float("cost_of_equity")
+        if not math.isfinite(rate_used):
+            rate_used = _as_float("wacc")
         upside = _as_float("upside_pct")
         if not math.isfinite(upside) and math.isfinite(fair_value) \
                 and math.isfinite(price) and price > 0:

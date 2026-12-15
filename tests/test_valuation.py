@@ -1055,3 +1055,48 @@ def test_the_summary_does_not_turn_the_gap_into_a_verdict(stub_providers):
     assert "Modigliani" not in result.summary
     # L'écart reste disponible, étiqueté comme un rang sur la carte.
     assert result.upside_pct == pytest.approx(-83.17)
+
+
+def test_the_multiple_carries_the_price_when_the_dcf_refuses(stub_providers):
+    """Le cas pour lequel le second avis existe.
+
+    Le pilier sortait en avance dès que le DCF refusait, donc il jetait le
+    multiple exactement quand il sert. L'amont avait trouvé le même défaut
+    dans son propre code. Mesuré sur NextEra : DCF refusé pour dette nette
+    supérieure à la valeur actualisée, multiple à 56,79 ±13,2 % avec un R²
+    ajusté de 0,66 sur 27 pairs.
+    """
+    stub_providers["fair_value"] = {
+        "ticker": "TEST", "ok": False, "mode": "required", "currency": "USD",
+        "reason": "net debt exceeds discounted firm value",
+        "multiple_ok": True, "multiple_fair_value": 56.79,
+        "multiple_low": 49.29, "multiple_high": 64.29,
+        "multiple_band_pct": 13.21, "multiple_adj_r2": 0.665,
+        "multiple_n_peers": 27,
+    }
+    result = analyze("TEST", CFG)
+    assert result.fair_value == pytest.approx(56.79)
+    assert result.fair_value_low == pytest.approx(49.29)
+    assert result.valuation_mode == "multiple"
+    assert math.isfinite(result.upside_pct)
+
+    pillar = next(p for p in result.pillars if p.key == "valuation")
+    assert pillar.details["source"] == "multiple sectoriel"
+    assert pillar.details["multiple_n_peers"] == 27
+    # Le motif du refus du DCF reste visible : il explique d'où vient le prix.
+    assert "net debt" in pillar.details["dcf_reason"]
+    assert "R² ajusté de 0.67" in pillar.explanation   # 0,665 arrondi
+    # Et la limite du multiple est dite, pas masquée.
+    assert "combien le marché paie" in pillar.explanation
+
+
+def test_a_refusal_without_a_multiple_stays_a_refusal(stub_providers):
+    """Les banques : ni le DCF ni le multiple ne sait les valoriser."""
+    stub_providers["fair_value"] = {
+        "ticker": "TEST", "ok": False, "mode": "required", "reason": "no EBIT",
+        "multiple_ok": False, "multiple_reason": "sector did not cross-validate",
+    }
+    result = analyze("TEST", CFG)
+    assert math.isnan(result.fair_value)
+    pillar = next(p for p in result.pillars if p.key == "valuation")
+    assert "établissement financier" in pillar.explanation

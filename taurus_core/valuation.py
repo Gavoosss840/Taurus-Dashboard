@@ -311,6 +311,68 @@ def _build_valuation_pillar(
         # abandonné.
         return _empty("module absent", fair_value_bridge.unavailable_message(cfg))
 
+    def _num(key):
+        raw = fv.get(key)
+        try:
+            out = float(raw)                       # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return float("nan")
+        return out if math.isfinite(out) else float("nan")
+
+    # ── Le DCF a refusé, mais le multiple a répondu ───────────────────── #
+    # C'est le cas pour lequel le second avis existe, et c'est exactement
+    # celui où ce pilier sortait en avance : il renvoyait « non valorisée »
+    # alors que le multiple avait un prix. L'amont avait trouvé le même
+    # défaut dans son propre code — le multiple ne tournait qu'après un DCF
+    # réussi, donc jamais sur les titres qui le justifient.
+    #
+    # Mesuré sur NextEra : DCF refusé pour dette nette supérieure à la valeur
+    # actualisée, multiple à 56,79 ±13,2 % avec un R² ajusté de 0,66 sur
+    # 27 pairs.
+    if not fv.get("ok") and fv.get("multiple_ok"):
+        m_fair = _num("multiple_fair_value")
+        m_low, m_high = _num("multiple_low"), _num("multiple_high")
+        m_band, m_r2 = _num("multiple_band_pct"), _num("multiple_adj_r2")
+        m_peers = int(_num("multiple_n_peers") or 0)
+        currency = str(fv.get("currency") or "")
+        refus = str(fv.get("reason") or "")
+        if math.isfinite(m_fair):
+            headline = (f"{m_fair:,.2f}".replace(",", " ")
+                        + (f" ({m_low:,.2f} – {m_high:,.2f})".replace(",", " ")
+                           if math.isfinite(m_low) and math.isfinite(m_high) else ""))
+            explanation = (
+                f"Le flux de trésorerie actualisé refuse ce titre : {refus}. "
+                f"Le multiple EV/EBIT de son secteur, lui, répond "
+                f"{m_fair:,.2f} {currency}".replace(",", " ")
+            )
+            if math.isfinite(m_band):
+                explanation += f" ±{m_band:.0f} %"
+            explanation += (
+                f", avec un R² ajusté de {m_r2:.2f} sur {m_peers} pairs. "
+                "C'est précisément le cas pour lequel ce second avis existe — "
+                "les sociétés dont la dette nette dépasse la valeur actualisée "
+                "de l'entreprise, foncières et services aux collectivités en "
+                "tête, relèvent de l'actif net ou des comparables, pas d'un "
+                "flux actualisé.\n\nÀ lire avec sa limite : ce prix répond à "
+                "« combien le marché paie-t-il une société comme celle-ci », "
+                "pas à « combien vaut-elle ». Si le marché entier est cher, ce "
+                "chiffre l'est aussi. Le modèle se valide par un-contre-tous à "
+                "chaque appel et refuse s'il ne bat pas la médiane de son "
+                "secteur ; quatre secteurs passent aujourd'hui."
+            )
+            return Pillar(
+                key="valuation", name=name, score=0.0, weight=weight,
+                available=False, headline=headline, verdict="NEUTRE",
+                explanation=explanation,
+                details={
+                    "scores_verdict": False, "source": "multiple sectoriel",
+                    "dcf_reason": refus, "currency": currency,
+                    "multiple_fair_value": m_fair, "multiple_low": m_low,
+                    "multiple_high": m_high, "multiple_band_pct": m_band,
+                    "multiple_adj_r2": m_r2, "multiple_n_peers": m_peers,
+                },
+            )
+
     if not fv.get("ok"):
         reason = str(fv.get("reason") or "non valorisée")
         # « no growth estimate » n'est presque jamais une propriété de la
@@ -355,14 +417,6 @@ def _build_valuation_pillar(
             explanation,
             {"scores_verdict": False, "reason": reason, "mode": fv.get("mode")},
         )
-
-    def _num(key):
-        raw = fv.get(key)
-        try:
-            out = float(raw)                       # type: ignore[arg-type]
-        except (TypeError, ValueError):
-            return float("nan")
-        return out if math.isfinite(out) else float("nan")
 
     fair = _num("fair_value")
     low, high = _num("low"), _num("high")
@@ -1286,7 +1340,22 @@ def analyze(ticker: str, cfg: ValuationConfig = DEFAULT_CONFIG) -> Analysis:
     valuation_mode = ""
     rate_used = float("nan")
     upside = float("nan")
-    if fv is not None and fv.get("ok"):
+    if fv is not None and not fv.get("ok") and fv.get("multiple_ok"):
+        # Le DCF refuse, le multiple répond : c'est lui qui porte le prix.
+        def _as_float(key):
+            try:
+                out = float(fv.get(key))           # type: ignore[arg-type]
+            except (TypeError, ValueError):
+                return float("nan")
+            return out if math.isfinite(out) else float("nan")
+
+        fair_value = _as_float("multiple_fair_value")
+        fair_low, fair_high = _as_float("multiple_low"), _as_float("multiple_high")
+        fair_band = _as_float("multiple_band_pct")
+        valuation_mode = "multiple"
+        if math.isfinite(fair_value) and math.isfinite(price) and price > 0:
+            upside = (fair_value / price - 1.0) * 100.0
+    elif fv is not None and fv.get("ok"):
         def _as_float(key):
             try:
                 out = float(fv.get(key))           # type: ignore[arg-type]

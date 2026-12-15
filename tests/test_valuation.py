@@ -1100,3 +1100,43 @@ def test_a_refusal_without_a_multiple_stays_a_refusal(stub_providers):
     assert math.isnan(result.fair_value)
     pillar = next(p for p in result.pillars if p.key == "valuation")
     assert "établissement financier" in pillar.explanation
+
+
+def test_the_half_width_is_computed_from_the_bounds_not_taken_on_trust(stub_providers):
+    """Le champ band_pct du module ne concorde pas avec ses propres bornes.
+
+    Mesuré sur NextEra : il annonce 13,45 % alors que la fourchette
+    45,31 – 73,14 autour de 58,35 fait ±23,85 %, et qu'elle est asymétrique
+    (−22,35 % / +25,36 %). Les deux ne peuvent pas être vraies ; les bornes
+    sont ce que l'utilisateur lit, donc c'est d'elles qu'on déduit la
+    demi-largeur. La valeur du module reste exposée à part.
+    """
+    stub_providers["fair_value"] = {
+        "ticker": "TEST", "ok": False, "mode": "required", "currency": "USD",
+        "reason": "net debt exceeds discounted firm value",
+        "multiple_ok": True, "multiple_fair_value": 58.3469,
+        "multiple_low": 45.3055, "multiple_high": 73.1422,
+        "multiple_band_pct": 13.449, "multiple_adj_r2": 0.6896,
+        "multiple_n_peers": 24,
+    }
+    result = analyze("TEST", CFG)
+    assert result.fair_value_band_pct == pytest.approx(23.85, abs=0.05)
+    pillar = next(p for p in result.pillars if p.key == "valuation")
+    assert pillar.details["multiple_band_pct"] == pytest.approx(23.85, abs=0.05)
+    # Et l'écart avec le chiffre du module reste visible.
+    assert pillar.details["multiple_band_pct_module"] == pytest.approx(13.449)
+
+
+def test_a_declined_multiple_says_why(stub_providers):
+    """CBRE n'affichait rien : ni prix, ni raison de ne pas en avoir."""
+    stub_providers["fair_value"] = {
+        "ticker": "TEST", "ok": False, "mode": "required",
+        "reason": "net debt exceeds discounted firm value",
+        "multiple_ok": False,
+        "multiple_reason": "sector did not cross-validate",
+    }
+    result = analyze("TEST", CFG)
+    pillar = next(p for p in result.pillars if p.key == "valuation")
+    assert "second avis" in pillar.explanation
+    assert "cross-validate" in pillar.explanation
+    assert pillar.details["multiple_reason"] == "sector did not cross-validate"

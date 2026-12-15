@@ -274,6 +274,26 @@ def _build_alpha_pillar(result: Optional[AlphaResult], cfg: ValuationConfig) -> 
     )
 
 
+def _half_width_pct(fair: float, low: float, high: float) -> float:
+    """Demi-largeur de la fourchette, calculée et non reprise du fournisseur.
+
+    Le champ `band_pct` du module de valorisation ne concorde pas avec les
+    bornes qu'il renvoie lui-même : mesuré sur NextEra, il annonce 13,45 %
+    alors que la fourchette 45,31 – 73,14 autour de 58,35 fait ±23,85 %, et
+    qu'elle est de surcroît asymétrique (−22,35 % / +25,36 %). Les deux ne
+    peuvent pas être vraies.
+
+    Les bornes sont ce que l'utilisateur lit ; on en déduit donc la
+    demi-largeur, et la valeur annoncée par le module est conservée à part pour
+    que l'écart reste visible plutôt que masqué.
+    """
+    if not all(isinstance(x, float) and math.isfinite(x) for x in (fair, low, high)):
+        return float("nan")
+    if fair <= 0:
+        return float("nan")
+    return (high - low) / 2.0 / fair * 100.0
+
+
 def _build_valuation_pillar(
     fv: Optional[Dict[str, object]],
     value: Optional[IntrinsicValue],
@@ -332,7 +352,11 @@ def _build_valuation_pillar(
     if not fv.get("ok") and fv.get("multiple_ok"):
         m_fair = _num("multiple_fair_value")
         m_low, m_high = _num("multiple_low"), _num("multiple_high")
-        m_band, m_r2 = _num("multiple_band_pct"), _num("multiple_adj_r2")
+        m_band_module = _num("multiple_band_pct")
+        m_band = _half_width_pct(m_fair, m_low, m_high)
+        if not math.isfinite(m_band):
+            m_band = m_band_module
+        m_r2 = _num("multiple_adj_r2")
         m_peers = int(_num("multiple_n_peers") or 0)
         currency = str(fv.get("currency") or "")
         refus = str(fv.get("reason") or "")
@@ -369,6 +393,7 @@ def _build_valuation_pillar(
                     "dcf_reason": refus, "currency": currency,
                     "multiple_fair_value": m_fair, "multiple_low": m_low,
                     "multiple_high": m_high, "multiple_band_pct": m_band,
+                    "multiple_band_pct_module": m_band_module,
                     "multiple_adj_r2": m_r2, "multiple_n_peers": m_peers,
                 },
             )
@@ -412,15 +437,25 @@ def _build_valuation_pillar(
                 "le module refuse de renvoyer un prix négatif. Cela frappe "
                 "surtout les foncières."
             )
+        motif_multiple = str(fv.get("multiple_reason") or "")
+        if motif_multiple:
+            explanation += (
+                f" Le second avis par multiple sectoriel n'a pas pu prendre le "
+                f"relais non plus : {motif_multiple}."
+            )
         return _empty(
             "non valorisée",
             explanation,
-            {"scores_verdict": False, "reason": reason, "mode": fv.get("mode")},
+            {"scores_verdict": False, "reason": reason, "mode": fv.get("mode"),
+             "multiple_reason": motif_multiple or None},
         )
 
     fair = _num("fair_value")
     low, high = _num("low"), _num("high")
-    band = _num("band_pct")
+    band_module = _num("band_pct")
+    band = _half_width_pct(fair, low, high)
+    if not math.isfinite(band):
+        band = band_module
     # Le taux à AFFICHER est le taux EXIGÉ, pas le coût moyen du capital. En
     # mode exigé, le module pose `cost_of_equity = required_return` puis en
     # déduit un WACC qui y mêle le coût de la dette : mesuré au même taux
@@ -554,6 +589,7 @@ def _build_valuation_pillar(
         "low": low,
         "high": high,
         "band_pct": band,
+        "band_pct_module": band_module,
         "upside_pct": upside,
         "wacc": wacc,
         "cost_of_equity": rate,
@@ -1351,7 +1387,9 @@ def analyze(ticker: str, cfg: ValuationConfig = DEFAULT_CONFIG) -> Analysis:
 
         fair_value = _as_float("multiple_fair_value")
         fair_low, fair_high = _as_float("multiple_low"), _as_float("multiple_high")
-        fair_band = _as_float("multiple_band_pct")
+        fair_band = _half_width_pct(fair_value, fair_low, fair_high)
+        if not math.isfinite(fair_band):
+            fair_band = _as_float("multiple_band_pct")
         valuation_mode = "multiple"
         if math.isfinite(fair_value) and math.isfinite(price) and price > 0:
             upside = (fair_value / price - 1.0) * 100.0
@@ -1365,7 +1403,9 @@ def analyze(ticker: str, cfg: ValuationConfig = DEFAULT_CONFIG) -> Analysis:
 
         fair_value = _as_float("fair_value")
         fair_low, fair_high = _as_float("low"), _as_float("high")
-        fair_band = _as_float("band_pct")
+        fair_band = _half_width_pct(fair_value, fair_low, fair_high)
+        if not math.isfinite(fair_band):
+            fair_band = _as_float("band_pct")
         valuation_mode = str(fv.get("mode") or "")
         # Le taux EXIGÉ, pas le WACC : voir `_build_valuation_pillar`.
         rate_used = _as_float("cost_of_equity")

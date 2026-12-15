@@ -277,6 +277,18 @@ def estimate(
             second = module.fair_value(ticker, **retry)
             if second.get("multiple_ok"):
                 result = second
+            else:
+                # Le multiple a décliné : on garde le résultat du flux
+                # actualisé, mais on rapatrie SON motif. Sans ça, l'utilisateur
+                # voit « pas de second avis » sans savoir si on ne l'a pas
+                # demandé ou si le modèle a refusé de se prononcer — mesuré sur
+                # CBRE, qui n'affichait rien du tout.
+                result["multiple_reason"] = (
+                    second.get("multiple_reason")
+                    or "le multiple sectoriel n'a pas validé sa propre "
+                       "régression sur ce secteur"
+                )
+                result["multiple_ok"] = False
     except Exception as exc:
         logger.warning("taurus.fair_value en erreur pour %s : %s", ticker, exc)
         return {

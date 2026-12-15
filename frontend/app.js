@@ -287,6 +287,19 @@ function detailRows(pillar, currency) {
     /* Limite 4 : la chaîne complète du bêta, mutualisé puis réendetté. */
     rows.push(["Origine du bêta", d.beta_source || "—"]);
     rows.push(["Région de primes", d.region || "—"]);
+    /* Second avis. Il sert là où le flux actualisé échoue, et quand les deux
+       divergent fortement l'écart est lui-même l'information. */
+    if (d.multiple_fair_value != null) {
+      rows.push(["Second avis — multiple sectoriel",
+        `${formatAmount(d.multiple_fair_value, d.currency || currency)}`
+        + (d.multiple_band_pct != null
+            ? ` ±${formatNumber(d.multiple_band_pct, 0)}${NBSP}%` : "")]);
+      rows.push(["Qualité du multiple",
+        `R²${NBSP}${formatNumber(d.multiple_adj_r2, 2)} sur `
+        + `${formatNumber(d.multiple_n_peers, 0)} pairs`]);
+    } else if (d.multiple_reason) {
+      rows.push(["Second avis", `indisponible — ${d.multiple_reason}`]);
+    }
     if (d.residual_income_divergence_pct != null) {
       rows.push(["Seconde lecture (revenu résiduel)",
         `${formatPercent(d.residual_income_divergence_pct, 1)} `

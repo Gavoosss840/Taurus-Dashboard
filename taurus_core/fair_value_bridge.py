@@ -39,20 +39,50 @@ long terme). Le champ `band_note` que le module renvoie est non vide quand on
 s'est retrouvé dans le mauvais mode ; la passerelle le traite comme une erreur
 de configuration, pas comme une remarque.
 
-L'unité de prix, mesurée et non supposée
-----------------------------------------
-Londres cote en pence, Tel Aviv en agorot, Johannesburg en cents. La
-documentation de l'amont demande de passer `price=` « dans la même unité que la
-cotation », mais le code dit l'inverse dès que le nombre d'actions est connu :
-`fair_value = valeur_des_capitaux_propres / actions`, donc dans l'unité
-PRINCIPALE de la devise de publication. Mesuré sur Shell (SHEL.L) :
+Le second avis : le multiple sectoriel
+--------------------------------------
+L'amont a ajouté un multiple EV/EBIT sectoriel, et a mesuré que l'argument qui
+plaidait pour — une fourchette observée plutôt que postulée — se retourne à
+l'échelle de l'indice : R² de 0,042 et fourchette de ±66 %, soit huit à dix
+fois celle du flux actualisé. Rien n'est codé en dur : le modèle se valide par
+un-contre-tous à chaque appel et refuse s'il ne bat pas la médiane de son
+secteur d'un dixième. Quatre secteurs passent — collectivités (±12 %),
+immobilier (±34 %), technologie, santé.
 
-    price=3832,5 (pence)  ->  upside_pct = −98,4 %
-    price=38,325 (livres) ->  upside_pct = +60,9 %
+Il sert là où le flux actualisé échoue : NextEra et CBRE sont refusés par le
+DCF et valorisés par le multiple. Il coûte le téléchargement d'un panel de
+pairs, que le mode « taux exigé » évite. Le tableau de bord ne le paie donc
+que sur refus du DCF, sauf si `cfg.second_opinion` vaut "always" — auquel cas
+il sert aussi de contre-expertise, ce qui a son intérêt : sur American Tower
+le DCF répond 57 par action contre 190 de cours et 214 au multiple, un
+désaccord d'un facteur 3,7 dont le DCF seul ne donne aucun signe.
 
-La passerelle passe donc le prix NORMALISÉ par `fx.normalise_currency`, c'est-à-
-dire en unité principale. Avec le prix en pence, le tableau de bord afficherait
-une surévaluation catastrophique sur chaque titre londonien.
+Inutile de le demander pour une banque : ni l'un ni l'autre ne sait valoriser
+un établissement financier, et le multiple y sort à ±296 % sur un R² ajusté
+négatif.
+
+L'unité de prix : le contrat a été inversé en amont
+---------------------------------------------------
+Jusqu'au 14 décembre 2026, le module calculait `fair_value = capitaux propres /
+actions`, donc dans l'unité PRINCIPALE de la devise de publication, alors que
+sa documentation demandait un prix en unité de cotation. Mesuré sur Shell, un
+prix en pence donnait alors −98,4 % et le même prix en livres +60,9 %. La
+passerelle envoyait donc le prix normalisé.
+
+Le commit d18d96e a inversé le contrat, et c'est le bon sens : **le prix se
+passe désormais dans l'unité de COTATION**, celle que l'utilisateur voit à
+l'écran, et la conversion se fait à l'intérieur. Les prix RENVOYÉS — juste
+valeur, bas et haut de fourchette — reviennent eux aussi dans l'unité de
+cotation.
+
+Conséquence mesurée pour la passerelle, qui envoyait encore l'unité principale :
+
+    Shell, prix en pence (nouveau contrat)   ->  upside  +61,7 %
+    Shell, prix en livres (ce qu'on envoyait) ->  upside  +16 073 %
+
+La passerelle envoie donc le prix BRUT de cotation et renormalise les prix
+reçus. Envoyer brut, recevoir brut, normaliser en sortie : une seule frontière
+d'unité, au même endroit que celle du reste du tableau de bord.
 """
 
 from __future__ import annotations
@@ -78,6 +108,16 @@ logger = logging.getLogger(__name__)
 #
 # Un suffixe inconnu retombe sur le dollar et la région américaine, et le
 # module émet alors sa propre note : une mauvaise devise est un mauvais prix.
+
+# Univers de pairs pour le multiple sectoriel. Il ne sert QU'À ÇA : la devise,
+# l'unité de cotation et la région de primes viennent du suffixe du ticker.
+# Une région sans équivalent n'obtient pas de second avis — des pairs d'un
+# autre continent vaudraient moins que pas de second avis du tout.
+_PEER_UNIVERSE: Dict[str, str] = {
+    "north_america": "sp500",
+    "europe":        "stoxx_europe",
+    "japan":         "nikkei225",
+}
 
 _MODULE_MEMO: Dict[str, object] = {}
 
@@ -173,6 +213,8 @@ def estimate(
     price: Optional[float] = None,
     market_cap: Optional[float] = None,
     required_return: Optional[float] = None,
+    subunit_factor: float = 1.0,
+    second_opinion: str = "",
     cfg: ValuationConfig = DEFAULT_CONFIG,
 ) -> Optional[Dict]:
     """Appelle `taurus.fair_value` et renvoie son dictionnaire, ou None.
@@ -181,28 +223,60 @@ def estimate(
     déduit du suffixe du ticker — mais restent acceptés pour la compatibilité
     des appelants.
 
-    `price` doit être dans l'unité PRINCIPALE de la devise, pas dans la
-    sous-unité de cotation : voir l'en-tête du module pour la mesure.
+    `price` est attendu dans l'unité PRINCIPALE, telle que le tableau de bord
+    la manipule partout ailleurs ; `subunit_factor` est le facteur de
+    `fx.normalise_currency` (0,01 pour les pence). La passerelle dé-normalise
+    avant l'appel et renormalise les prix reçus, de sorte qu'il n'existe qu'une
+    seule frontière d'unité dans tout le tableau de bord — ici.
+
+    `market_cap`, lui, reste dans l'unité principale des deux côtés : le module
+    le compare à une valeur de capitaux propres issue des comptes, qui est dans
+    cette unité.
     """
     module = load_module(cfg)
     if module is None:
         return None
 
+    second_opinion = second_opinion or getattr(cfg, "second_opinion", "on_failure")
     rate = required_return
     source = "appelant"
     if rate is None:
         rate, source = resolved_rate(cfg)
 
+    factor = float(subunit_factor) if subunit_factor else 1.0
+    if not math.isfinite(factor) or factor <= 0:
+        factor = 1.0
+
     kwargs: Dict[str, object] = {}
     if price is not None and math.isfinite(price) and price > 0:
-        kwargs["price"] = float(price)
+        # Dé-normalisation : le module veut l'unité de cotation.
+        kwargs["price"] = float(price) / factor
     if market_cap is not None and math.isfinite(market_cap) and market_cap > 0:
         kwargs["market_cap"] = float(market_cap)
     if rate is not None:
         kwargs["required_return"] = float(rate)
 
+    peers = _PEER_UNIVERSE.get(region or "")
+    if peers and second_opinion == "always":
+        kwargs["universe"] = peers
+        kwargs["multiple_fallback"] = True
+
     try:
         result = module.fair_value(ticker, **kwargs)
+        # Le multiple sectoriel coûte le téléchargement d'un panel de pairs,
+        # que le mode « taux exigé » évite justement. On ne le paie donc que
+        # lorsque le flux actualisé a refusé le titre — c'est là qu'il sert :
+        # NextEra et CBRE sont refusés par le DCF et valorisés par le multiple
+        # à ±12 % et ±34 %.
+        if (peers and second_opinion == "on_failure"
+                and not result.get("ok")
+                and "no EBIT" not in str(result.get("reason") or "")):
+            retry = dict(kwargs)
+            retry["universe"] = peers
+            retry["multiple_fallback"] = True
+            second = module.fair_value(ticker, **retry)
+            if second.get("multiple_ok"):
+                result = second
     except Exception as exc:
         logger.warning("taurus.fair_value en erreur pour %s : %s", ticker, exc)
         return {
@@ -210,6 +284,14 @@ def estimate(
             "reason": f"le module de valorisation a échoué ({type(exc).__name__})",
             "mode": "required" if rate is not None else "estimated",
         }
+
+    # Renormalisation des prix reçus, qui reviennent en unité de cotation.
+    if factor != 1.0:
+        for key in ("fair_value", "low", "high", "price",
+                    "multiple_fair_value", "multiple_low", "multiple_high"):
+            value = result.get(key)
+            if isinstance(value, (int, float)) and math.isfinite(float(value)):
+                result[key] = float(value) * factor
 
     result["rate_source"] = source
     if rate is None:

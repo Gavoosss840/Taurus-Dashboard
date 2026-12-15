@@ -460,9 +460,42 @@ def _build_valuation_pillar(
         "poids est reporté sur l'alpha et le momentum."
     )
 
+    # ── Second avis : le multiple sectoriel ───────────────────────────── #
+    mult_fair = _num("multiple_fair_value")
+    if math.isfinite(mult_fair):
+        mult_band = _num("multiple_band_pct")
+        explanation += (
+            f" Second avis — le multiple EV/EBIT du secteur donne "
+            f"{mult_fair:,.2f}".replace(",", " ")
+        )
+        if math.isfinite(mult_band):
+            explanation += f" ±{mult_band:.0f} %"
+        explanation += (
+            f" (R² ajusté {_num('multiple_adj_r2'):.2f} sur "
+            f"{int(_num('multiple_n_peers') or 0)} pairs). "
+        )
+        if math.isfinite(fair) and fair > 0:
+            ecart = mult_fair / fair
+            if ecart > 1.5 or ecart < 1 / 1.5:
+                explanation += (
+                    f"Les deux méthodes divergent d'un facteur {max(ecart, 1/ecart):.1f} : "
+                    "c'est en soi l'information. Le flux actualisé part des "
+                    "flux de l'entreprise, le multiple de ce que le marché "
+                    "paie des sociétés comparables."
+                )
+            else:
+                explanation += "Les deux méthodes concordent, ce qui est un vrai signal."
+
     details = {
         "scores_verdict": False,
         "mode": mode,
+        "multiple_fair_value": mult_fair,
+        "multiple_low": _num("multiple_low"),
+        "multiple_high": _num("multiple_high"),
+        "multiple_band_pct": _num("multiple_band_pct"),
+        "multiple_adj_r2": _num("multiple_adj_r2"),
+        "multiple_n_peers": _num("multiple_n_peers"),
+        "multiple_reason": fv.get("multiple_reason"),
         "fair_value": fair,
         "low": low,
         "high": high,
@@ -734,6 +767,7 @@ def _valuation_pillar(
     erp: float,
     extra: float,
     premium_detail: Dict[str, float],
+    subunit_factor: float,
     cfg: ValuationConfig,
 ) -> tuple[float, float, Optional[IntrinsicValue], Optional[CreditResult], List[str]]:
     """Valeur intrinsèque et solidité du bilan, dans la devise des comptes.
@@ -1168,7 +1202,7 @@ def analyze(ticker: str, cfg: ValuationConfig = DEFAULT_CONFIG) -> Analysis:
         market_cap, _accounting_cap, intrinsic, credit, value_notes = _valuation_pillar(
             accounting, quote, history, price, quote_currency,
             monthly_prices, alpha_result, risk_free, calibration,
-            erp, extra, premium_detail, cfg,
+            erp, extra, premium_detail, subunit_factor, cfg,
         )
         warnings.extend(value_notes)
 
@@ -1184,15 +1218,19 @@ def analyze(ticker: str, cfg: ValuationConfig = DEFAULT_CONFIG) -> Analysis:
     # l'endpoint de cotation du fournisseur est throttlé bien avant ses états
     # financiers, et sans eux il n'y a ni écart au prix ni croissance implicite.
     #
-    # Le prix passé est NORMALISÉ, c'est-à-dire dans l'unité principale de la
-    # devise — pas dans la sous-unité de cotation. Londres cote en pence, et le
-    # module calcule sa juste valeur par action depuis les comptes, donc en
-    # livres. Mesuré sur Shell : un prix en pence donne un écart de −98,4 %,
-    # le même prix en livres +60,9 %. La documentation de l'amont demande
-    # l'inverse ; le code et la mesure disent ceci.
+    # Le prix est transmis dans l'unité PRINCIPALE, comme partout ailleurs
+    # ici ; la passerelle le dé-normalise, puisque le module attend désormais
+    # l'unité de cotation, et renormalise les prix qu'il renvoie. Une seule
+    # frontière d'unité, chez elle.
+    #
+    # Le contrat a été inversé en amont le 14 décembre 2026 (d18d96e). Mesuré
+    # avant correction : Shell ressortait à +16 073 % d'écart au lieu de
+    # +61,7 %, parce que le tableau de bord envoyait encore l'unité
+    # principale à un module qui venait de passer à l'unité de cotation.
     fv = fair_value_bridge.estimate(
         symbol, region=guess.region, currency=quote_currency,
-        price=price, market_cap=market_cap, cfg=cfg,
+        price=price, market_cap=market_cap,
+        subunit_factor=subunit_factor, cfg=cfg,
     )
     if fv is None:
         warnings.append(fair_value_bridge.unavailable_message(cfg))

@@ -155,6 +155,18 @@ class ValuationConfig:
         )
     )
 
+    # Second avis par le multiple sectoriel EV/EBIT.
+    #   "on_failure" — seulement quand le flux actualisé refuse le titre.
+    #                  C'est là qu'il sert, et il coûte un panel de pairs.
+    #   "always"     — aussi comme contre-expertise. Sur American Tower, le
+    #                  DCF répond 57 par action contre 190 de cours et 214 au
+    #                  multiple : un désaccord d'un facteur 3,7 dont le DCF
+    #                  seul ne donne aucun signe.
+    #   "never"      — jamais.
+    second_opinion: str = field(
+        default_factory=lambda: os.environ.get("TAURUS_SECOND_OPINION", "on_failure")
+    )
+
     cache_dir: str = field(default_factory=lambda: os.environ.get("TAURUS_CACHE_DIR", ".cache"))
     cache_ttl_hours: float = field(default_factory=lambda: _env_float("TAURUS_CACHE_TTL_HOURS", 12.0))
 

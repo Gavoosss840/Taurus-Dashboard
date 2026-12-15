@@ -188,3 +188,77 @@ def test_the_suggested_rate_comes_from_the_module(monkeypatch):
 def test_no_suggested_rate_without_the_module(monkeypatch):
     monkeypatch.setattr(bridge, "load_module", lambda cfg=CFG: None)
     assert bridge.suggested_rate("north_america", CFG) is None
+
+
+# --------------------------------------------------------------------------- #
+#  L'unité de prix : aller-retour                                             #
+# --------------------------------------------------------------------------- #
+# Le contrat a été inversé en amont le 14 décembre 2026 : le prix se passe
+# désormais dans l'unité de COTATION et les prix reviennent dans cette unité.
+# Le tableau de bord manipule l'unité PRINCIPALE partout ailleurs, donc la
+# passerelle dé-normalise avant l'appel et renormalise après. Mesuré avant
+# correction : Shell ressortait à +16 073 % au lieu de +61,7 %.
+
+GBP_FACTOR = 0.01          # Londres cote en pence
+
+
+def test_the_price_is_denormalised_before_the_call(monkeypatch):
+    monkeypatch.setattr(bridge, "load_module", lambda cfg=CFG: fake_module({"ok": True}))
+    out = bridge.estimate("SHEL.L", price=38.325, subunit_factor=GBP_FACTOR,
+                          required_return=0.11, cfg=CFG)
+    # 38,325 livres -> 3 832,5 pence
+    assert out["_kwargs"]["price"] == pytest.approx(3832.5)
+
+
+def test_the_returned_prices_are_renormalised(monkeypatch):
+    monkeypatch.setattr(bridge, "load_module", lambda cfg=CFG: fake_module({
+        "ok": True, "fair_value": 6198.36, "low": 6198.36, "high": 6716.60,
+        "price": 3832.5,
+    }))
+    out = bridge.estimate("SHEL.L", price=38.325, subunit_factor=GBP_FACTOR,
+                          required_return=0.11, cfg=CFG)
+    assert out["fair_value"] == pytest.approx(61.9836)
+    assert out["high"] == pytest.approx(67.1660)
+    assert out["price"] == pytest.approx(38.325)
+
+
+def test_the_multiple_prices_are_renormalised_too(monkeypatch):
+    """Le second avis vient dans la même unité que le premier."""
+    monkeypatch.setattr(bridge, "load_module", lambda cfg=CFG: fake_module({
+        "ok": True, "multiple_fair_value": 5000.0, "multiple_low": 4000.0,
+        "multiple_high": 6000.0,
+    }))
+    out = bridge.estimate("SHEL.L", price=38.325, subunit_factor=GBP_FACTOR,
+                          required_return=0.11, cfg=CFG)
+    assert out["multiple_fair_value"] == pytest.approx(50.0)
+    assert out["multiple_low"] == pytest.approx(40.0)
+
+
+def test_a_major_unit_venue_is_untouched(monkeypatch):
+    """Le facteur vaut 1 sur les places sans sous-unité : rien ne bouge."""
+    monkeypatch.setattr(bridge, "load_module", lambda cfg=CFG: fake_module({
+        "ok": True, "fair_value": 131.98, "price": 338.65,
+    }))
+    out = bridge.estimate("AAPL", price=338.65, subunit_factor=1.0,
+                          required_return=0.11, cfg=CFG)
+    assert out["_kwargs"]["price"] == pytest.approx(338.65)
+    assert out["fair_value"] == pytest.approx(131.98)
+
+
+def test_an_absurd_factor_is_ignored_rather_than_propagated(monkeypatch):
+    monkeypatch.setattr(bridge, "load_module", lambda cfg=CFG: fake_module({
+        "ok": True, "fair_value": 100.0,
+    }))
+    for bad in (0.0, -1.0, float("nan")):
+        out = bridge.estimate("AAPL", price=50.0, subunit_factor=bad,
+                              required_return=0.11, cfg=CFG)
+        assert out["_kwargs"]["price"] == pytest.approx(50.0)
+        assert out["fair_value"] == pytest.approx(100.0)
+
+
+def test_the_market_cap_stays_in_the_major_unit(monkeypatch):
+    """Le module le compare à des capitaux propres issus des comptes."""
+    monkeypatch.setattr(bridge, "load_module", lambda cfg=CFG: fake_module({"ok": True}))
+    out = bridge.estimate("SHEL.L", price=38.325, market_cap=2.15e11,
+                          subunit_factor=GBP_FACTOR, required_return=0.11, cfg=CFG)
+    assert out["_kwargs"]["market_cap"] == pytest.approx(2.15e11)

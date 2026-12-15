@@ -61,33 +61,37 @@ La passerelle (`taurus_core/fair_value_bridge.py`) cherche dans l'ordre
 `TAURUS_PATH`, un dossier voisin `Trading-strategy-Taurus`, puis un paquet
 `taurus` déjà installé.
 
-### 2.2 Le taux exigé est obligatoire, et l'unité du prix se mesure
-
-**Deux pièges, tous deux corrigés après mesure.**
+### 2.2 Le taux exigé est obligatoire, et l'unité du prix a changé de sens
 
 *Le mode.* Omettre `required_return` sélectionne **silencieusement** le mode
 « taux estimé » : fourchette de 15 à 30 % par construction, et téléchargement
-du panel entier d'un univers pour bâtir un pool sectoriel de bêtas. En mode
-exigé la fourchette tombe vers 5 % et aucun pool n'est construit — sept titres
-en vingt et une secondes. La passerelle résout donc toujours un taux : celui de
-la configuration, sinon celui que l'amont suggère. Le champ `band_note` que le
-module renvoie est non vide exactement quand on s'est retrouvé dans le mauvais
-mode ; le tableau de bord le traite comme une **erreur de configuration**, pas
-comme une remarque.
+du panel entier d'un univers. En mode exigé la fourchette tombe vers 5 %. La
+passerelle résout donc toujours un taux, et traite un `band_note` non vide
+comme une **erreur de configuration**.
 
-*L'unité du prix.* La documentation de l'amont demande de passer `price=` dans
-l'unité de la cotation — donc en pence pour Londres. Le code dit l'inverse dès
-que le nombre d'actions est connu : `fair_value = capitaux propres / actions`,
-donc dans l'unité **principale** de la devise de publication. Mesuré sur Shell :
+*L'unité du prix, et son inversion.* Jusqu'au 14 décembre 2026 le module
+calculait sa juste valeur dans l'unité **principale** de la devise de
+publication, alors que sa documentation demandait un prix en unité de
+cotation. Signalé en amont, mesuré, et **le contrat a été inversé** (d18d96e) :
+le prix se passe désormais dans l'unité de **cotation**, et les prix renvoyés
+reviennent dans cette même unité.
 
-| `price` transmis | `upside_pct` |
+Le tableau de bord manipule l'unité principale partout ailleurs. La passerelle
+dé-normalise donc avant l'appel et renormalise après : **une seule frontière
+d'unité**, chez elle. Mesuré sur Shell au moment de la bascule, avant
+correction :
+
+| prix transmis | écart renvoyé |
 |---|---|
-| 3 832,5 (pence) | **−98,4 %** |
-| 38,325 (livres) | **+60,9 %** |
+| en livres (ce qu'on envoyait encore) | **+16 073 %** |
+| en pence (nouveau contrat) | **+61,7 %** |
 
-Le tableau de bord transmet donc le prix **normalisé** par
-`fx.normalise_currency`. Avec le prix en pence, chaque titre londonien,
-israélien ou sud-africain aurait affiché une surévaluation catastrophique.
+Vérifié après correction, de bout en bout : Shell 35,09 GBP contre une juste
+valeur de 63,66 GBP (63,66 – 69,15), +81,4 % ; Apple inchangée à 136,56
+(127,12 – 146,66), −58,3 % ; JPMorgan refusée avec le bon motif.
+
+C'est la deuxième fois que cette unité casse, dans les deux sens. Les tests de
+la passerelle couvrent maintenant l'aller-retour explicitement.
 
 ### 2.3 Les deux modes, et la différence est tout le sujet
 
@@ -124,6 +128,34 @@ L'écart vient de leur dette, pas d'une décision. Afficher le WACC sous le
 libellé « taux exigé » laisserait croire que le seuil change d'un titre à
 l'autre. La carte montre donc le **taux exigé** ; le WACC figure dans le détail
 du pilier, puisque c'est lui qui actualise effectivement.
+
+### 2.3ter Le second avis : multiple EV/EBIT sectoriel
+
+L'amont a ajouté un second estimateur, et a mesuré que l'argument qui plaidait
+pour — une fourchette observée plutôt que postulée — **se retourne** à
+l'échelle de l'indice : R² de 0,042 sur tout le S&P 500 et fourchette de
+±66 %, soit huit à dix fois celle du flux actualisé.
+
+Rien n'est codé en dur : le modèle se valide par un-contre-tous à chaque appel
+et refuse s'il ne bat pas la médiane de son secteur d'au moins un dixième.
+Quatre secteurs passent — collectivités (±12 % hors échantillon), immobilier
+(±34 %), technologie, santé. Les services financiers sortent à ±296 % sur un
+R² ajusté négatif : ni le DCF ni le multiple ne sait valoriser une banque.
+
+Il coûte le téléchargement d'un panel de pairs, que le mode « taux exigé »
+évite justement. Le tableau de bord ne le paie donc que **sur refus du flux
+actualisé** (`second_opinion = "on_failure"`, le défaut), ce qui est là où il
+sert : NextEra et CBRE sont refusés par le DCF et valorisés par le multiple.
+
+`TAURUS_SECOND_OPINION=always` le demande aussi en contre-expertise, et ça a
+son intérêt : sur American Tower le DCF répond 57 par action contre 190 de
+cours et 214 au multiple — **un désaccord d'un facteur 3,7 dont le DCF seul ne
+donne aucun signe**. Quand les deux concordent, c'est un vrai signal ; quand
+ils divergent, l'écart est lui-même l'information, et le pilier le dit.
+
+Les pairs viennent d'un univers de l'algorithme, choisi sur la région — et
+seulement pour ça. Une région sans équivalent n'obtient pas de second avis :
+des pairs d'un autre continent vaudraient moins que pas de second avis.
 
 ### 2.4 Les quatre limites, affichées et non masquées
 

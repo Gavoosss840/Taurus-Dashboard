@@ -482,9 +482,18 @@ def _build_valuation_pillar(
         headline = f"{fair:,.2f}".replace(",", " ")
 
     if mode == "required":
-        origine = ("que vous avez fixé" if fv.get("rate_source") == "configuration"
-                   else "suggéré par l'algorithme : taux sans risque plus prime "
-                        "de marché de long terme")
+        if fv.get("rate_source") == "configuration":
+            origine = "que vous avez fixé"
+        elif fv.get("premium_source") == "implied":
+            origine = ("taux sans risque plus la prime de risque IMPLICITE du "
+                       "marché, celle qui égalise la valeur agrégée du modèle "
+                       "et la capitalisation agrégée de l'univers")
+        elif fv.get("premium_source") == "historical":
+            origine = ("taux sans risque plus la prime HISTORIQUE — la prime "
+                       "implicite n'a pas pu être résolue, et l'historique "
+                       "sous-estime chaque valeur")
+        else:
+            origine = "suggéré par l'algorithme"
         amorce = (
             f"Au taux de rendement exigé de {rate * 100:.2f} % ({origine}), la "
             "valeur ressort à "
@@ -601,6 +610,8 @@ def _build_valuation_pillar(
         "beta_source": fv.get("beta_source"),
         "region": fv.get("region"),
         "rate_source": fv.get("rate_source"),
+        "premium_source": fv.get("premium_source"),
+        "equity_premium": fv.get("equity_premium"),
         "band_note": str(fv.get("band_note") or ""),
         "notes": [str(n) for n in (fv.get("notes") or [])],
         "currency": currency,
@@ -1331,6 +1342,36 @@ def analyze(ticker: str, cfg: ValuationConfig = DEFAULT_CONFIG) -> Analysis:
         # le calcul est parti en mode « taux estimé », dont la fourchette fait
         # 15 à 30 % par construction et qui télécharge un univers entier. C'est
         # une erreur de configuration du tableau de bord.
+        # La prime implicite retire PAR CONSTRUCTION toute capacité à dire que
+        # le marché entier est cher : elle est résolue pour que la valeur
+        # agrégée du modèle égale la capitalisation agrégée de l'univers. Ce
+        # qui survit est la position RELATIVE, ce dont un sélectionneur de
+        # titres a besoin. Une vue sur le niveau de l'indice est une autre
+        # question, à laquelle ce chiffre ne répond plus.
+        prime = str(fv.get("premium_source") or "")
+        if prime == "implied":
+            warnings.append(
+                "Le taux exigé repose sur la prime de risque IMPLICITE — celle "
+                "que le marché price aujourd'hui, résolue pour que la valeur "
+                "agrégée du modèle égale la capitalisation agrégée de "
+                "l'univers. Conséquence à connaître : ce calibrage retire par "
+                "construction toute capacité à dire que le marché dans son "
+                "ensemble est cher ou bon marché. Ce qui reste exploitable est "
+                "la position de ce titre PAR RAPPORT aux autres."
+            )
+        elif prime == "historical":
+            warnings.append(
+                "Repli sur la prime de risque HISTORIQUE : la prime implicite "
+                "n'a pas pu être résolue. L'historique vaut environ le double "
+                "de l'implicite (6,8 % contre 3,4 % mesurés en amont), et elle "
+                "SOUS-ESTIME donc chaque valeur — à 6,8 % le modèle valorise "
+                "l'indice à 0,64× sa capitalisation. Le prix affiché est un "
+                "plancher, pas une estimation."
+            )
+        note_taux = str(fv.get("rate_note") or "").strip()
+        if note_taux:
+            warnings.append("Taux exigé : " + note_taux)
+
         band_note = str(fv.get("band_note") or "").strip()
         if band_note:
             warnings.append(

@@ -121,6 +121,11 @@ _PEER_UNIVERSE: Dict[str, str] = {
 
 _MODULE_MEMO: Dict[str, object] = {}
 
+# Détail du dernier taux résolu : source de la prime, sa valeur, la note
+# éventuelle. Exposé pour que le tableau de bord puisse dire D'OÙ vient le
+# taux, ce qui décide de la lecture du prix.
+_RATE_DETAIL: Dict[str, object] = {}
+
 
 def _candidate_roots(cfg: ValuationConfig) -> List[Path]:
     roots: List[Path] = []
@@ -189,6 +194,11 @@ def resolved_rate(cfg: ValuationConfig = DEFAULT_CONFIG) -> Tuple[Optional[float
         if module is None:
             return None
         try:
+            # Prime IMPLICITE par défaut : celle que le marché price
+            # aujourd'hui, et non la moyenne de 63 ans de rendements réalisés.
+            # Mesuré en amont : 3,42 % contre 6,77 % historique. C'était tout
+            # le décalage de niveau — à 6,77 % le modèle valorisait l'indice à
+            # 0,64× sa capitalisation, à 3,42 % exactement 1,00×.
             return module.suggested_required_return("sp500")
         except Exception as exc:
             logger.warning("Taux suggéré indisponible (%s).", exc)
@@ -196,13 +206,33 @@ def resolved_rate(cfg: ValuationConfig = DEFAULT_CONFIG) -> Tuple[Optional[float
 
     # Le taux suggéré exige les primes longues de Kenneth French : on le
     # mémorise, il ne bouge qu'avec le fichier mensuel.
-    data = cache.memoize("fair_value_suggested_rate_v1", _produce, cfg)
+    # v2 : la prime par défaut est passée d'historique à implicite, ce qui
+    # change le taux de plus de trois points. Une entrée v1 servirait l'ancien.
+    data = cache.memoize("fair_value_suggested_rate_v2", _produce, cfg)
     if not data:
         return None, "indisponible"
     try:
-        return float(data["required_return"]), "suggéré par l'algorithme"
+        rate = float(data["required_return"])
     except (KeyError, TypeError, ValueError):
         return None, "indisponible"
+
+    source = str(data.get("premium_source") or "")
+    if source == "implied":
+        label = "prime implicite du marché"
+    elif source == "historical":
+        # À signaler haut et fort : la prime historique fait environ le double
+        # de l'implicite, et elle SOUS-ESTIME donc chaque valeur.
+        label = "prime HISTORIQUE — sous-estime chaque valeur"
+    else:
+        label = "suggéré par l'algorithme"
+    _RATE_DETAIL.update({
+        "premium_source": source,
+        "premium": data.get("premium"),
+        "risk_free": data.get("risk_free"),
+        "note": str(data.get("note") or ""),
+        "required_return": rate,
+    })
+    return rate, label
 
 
 def estimate(
@@ -306,6 +336,10 @@ def estimate(
                 result[key] = float(value) * factor
 
     result["rate_source"] = source
+    if _RATE_DETAIL:
+        result["premium_source"] = _RATE_DETAIL.get("premium_source")
+        result["equity_premium"] = _RATE_DETAIL.get("premium")
+        result["rate_note"] = _RATE_DETAIL.get("note")
     if rate is None:
         # On n'a pas pu résoudre de taux : le module est donc parti en mode
         # estimé, ce qui est une erreur de configuration côté tableau de bord

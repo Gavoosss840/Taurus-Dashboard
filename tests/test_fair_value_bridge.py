@@ -262,3 +262,61 @@ def test_the_market_cap_stays_in_the_major_unit(monkeypatch):
     out = bridge.estimate("SHEL.L", price=38.325, market_cap=2.15e11,
                           subunit_factor=GBP_FACTOR, required_return=0.11, cfg=CFG)
     assert out["_kwargs"]["market_cap"] == pytest.approx(2.15e11)
+
+
+# --------------------------------------------------------------------------- #
+#  Le mur de dette nette franchi de justesse                                   #
+# --------------------------------------------------------------------------- #
+# Les capitaux propres valent « valeur d'entreprise − dette nette » ; quand les
+# deux sont presque égaux, l'erreur relative sur leur différence explose.
+# Mesuré sur NextEra après le passage à la prime implicite : 0,22 $ l'action
+# contre un cours de 79,20, soit 0,3 %. Avant la baisse du taux, le même titre
+# était proprement refusé et le multiple prenait le relais à 58,35.
+
+def module_two_calls(first, second):
+    """Un module qui renvoie `first` puis `second` sur deux appels."""
+    import types
+    module = types.ModuleType("taurus.fair_value")
+    appels = []
+
+    def fair_value(ticker, **kw):
+        appels.append(kw)
+        out = dict(second if len(appels) > 1 else first)
+        out["_kwargs"] = kw
+        return out
+
+    module.fair_value = fair_value
+    module.suggested_required_return = lambda universe: {"required_return": 0.0793}
+    module._appels = appels
+    return module
+
+
+def test_a_derisory_residual_is_treated_as_a_refusal(monkeypatch):
+    module = module_two_calls(
+        {"ok": True, "fair_value": 0.22, "price": 79.20},
+        {"ok": True, "fair_value": 0.22, "price": 79.20,
+         "multiple_ok": True, "multiple_fair_value": 58.35},
+    )
+    monkeypatch.setattr(bridge, "load_module", lambda cfg=CFG: module)
+    out = bridge.estimate("NEE", region="north_america", price=79.20,
+                          required_return=0.0793, cfg=CFG)
+    # Le second avis a été demandé malgré un ok=True initial.
+    assert len(module._appels) == 2
+    assert module._appels[1].get("multiple_fallback") is True
+    assert out["ok"] is False
+    assert out["net_debt_residual"] is True
+    assert out["multiple_fair_value"] == pytest.approx(58.35)
+    assert "mur de dette nette" in out["reason"]
+
+
+def test_a_plausible_value_is_left_alone(monkeypatch):
+    """Une vraie surévaluation de 60 % n'est pas un résidu."""
+    module = module_two_calls(
+        {"ok": True, "fair_value": 32.00, "price": 79.20}, {},
+    )
+    monkeypatch.setattr(bridge, "load_module", lambda cfg=CFG: module)
+    out = bridge.estimate("X", region="north_america", price=79.20,
+                          required_return=0.0793, cfg=CFG)
+    assert len(module._appels) == 1          # pas de second appel
+    assert out["ok"] is True
+    assert not out.get("net_debt_residual")

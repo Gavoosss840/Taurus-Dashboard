@@ -298,15 +298,48 @@ def estimate(
         # lorsque le flux actualisé a refusé le titre — c'est là qu'il sert :
         # NextEra et CBRE sont refusés par le DCF et valorisés par le multiple
         # à ±12 % et ±34 %.
+        # Le mur de dette nette, franchi de justesse, n'est pas une
+        # valorisation. Les capitaux propres valent « valeur d'entreprise −
+        # dette nette » ; quand les deux sont presque égaux, l'erreur relative
+        # sur leur différence explose. Mesuré sur NextEra après le passage à
+        # la prime implicite : 0,22 $ l'action contre un cours de 79,20, soit
+        # 0,3 % — économiquement indiscernable d'une valeur négative, que le
+        # module supprime déjà. Avant la baisse du taux, le même titre était
+        # proprement refusé et le multiple prenait le relais à 58,35.
+        #
+        # On traite donc un résidu dérisoire comme un refus, pour que le second
+        # avis reprenne la main.
+        residu = False
+        if result.get("ok"):
+            try:
+                fv_px, mkt_px = float(result.get("fair_value")), float(result.get("price"))
+                residu = (math.isfinite(fv_px) and math.isfinite(mkt_px)
+                          and mkt_px > 0 and 0 < fv_px < 0.10 * mkt_px)
+            except (TypeError, ValueError):
+                residu = False
+            if residu:
+                logger.info(
+                    "%s : juste valeur %.2f contre un cours de %.2f (%.1f %%) — "
+                    "résidu du mur de dette nette, traité comme un refus.",
+                    ticker, fv_px, mkt_px, fv_px / mkt_px * 100)
+                result["net_debt_residual"] = True
+
         if (peers and second_opinion == "on_failure"
-                and not result.get("ok")
+                and (not result.get("ok") or residu)
                 and "no EBIT" not in str(result.get("reason") or "")):
             retry = dict(kwargs)
             retry["universe"] = peers
             retry["multiple_fallback"] = True
             second = module.fair_value(ticker, **retry)
             if second.get("multiple_ok"):
+                motif = result.get("reason") or (
+                    "la valeur des capitaux propres n'est qu'un résidu du mur "
+                    "de dette nette, trop mal conditionné pour être un prix"
+                    if residu else "")
                 result = second
+                result["reason"] = motif
+                result["ok"] = False
+                result["net_debt_residual"] = residu
             else:
                 # Le multiple a décliné : on garde le résultat du flux
                 # actualisé, mais on rapatrie SON motif. Sans ça, l'utilisateur
